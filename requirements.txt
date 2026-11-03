@@ -1,0 +1,21 @@
+# research/json_agent_module/requirements.txt
+#
+# Agent core (json_agent_data.py, json_agent_tools.py, json_agent_prompts.py,
+# json_agent_llm.py, json_agent_core.py).
+# Only pydantic is required; the other three have a built-in fallback.
+pydantic>=2.13
+tiktoken>=0.14
+rapidfuzz>=3.14
+rich>=13
+
+# Service (json_agent_service.py) - file loading only.
+pandas>=2.2
+openpyxl>=3.1
+xlrd>=2.0
+charset-normalizer>=3.0
+orjson>=3.9
+
+# No LLM library is listed on purpose.  The caller passes their own LLM object
+# in and the agent calls it through the methods that object already has, so the
+# caller's installed version is the only one involved and nothing here can
+# conflict with it.
