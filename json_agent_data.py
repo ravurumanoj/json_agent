@@ -21,7 +21,8 @@ What is inside, in order:
 7.  Schema extraction       - a readable summary of any JSON shape, built
     without recursion.
 8.  Search index            - built once, reused by every ``search`` call.
-9.  Value shaping           - trimming a value down to what the LLM asked for.
+9.  Value shaping           - trimming a value down to what the LLM asked for,
+    and ``prepare_data``, which removes null / excluded fields before a run.
 10. ``Dataset`` / ``DataStore`` - the data of one run, held in memory.
 
 Only ``pydantic`` is required.  ``tiktoken`` and ``rapidfuzz`` are used when
@@ -40,7 +41,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -77,6 +78,8 @@ __all__ = [
     "SearchIndex",
     "shape_value",
     "plain_fields",
+    "prepare_data",
+    "make_dataset",
     "Dataset",
     "DataStore",
 ]
@@ -141,6 +144,19 @@ class JsonAgentConfig(BaseModel):
     schema_max_keys: int = Field(50, ge=5, description="Keys shown for one large object; the rest are counted, not listed.")
     search_record_tokens: int = Field(600, ge=100, description="Size cap for one record returned by search.")
     search_index_limit: int = Field(400_000, ge=1000, description="Entries kept in the search index of one dataset.")
+
+    # --- what the agent sees of nested data -------------------------------
+    # The LLM never gets a dataset whole: it reads the schema, then asks for
+    # the parts it needs at the depth it needs.  These decide how much one
+    # tool result shows, and what is removed before the run starts.
+    schema_max_depth: int = Field(6, ge=1, le=12, description="Levels of nesting shown in the schema summary of the system prompt.")
+    max_text_chars: int = Field(400, ge=50, description="Longest text shown whole in a tool result; longer text is cut with a visible '(+N chars)' marker and can be read whole with get_values max_chars.")
+    drop_null_fields: bool = Field(False, description="Remove object keys whose value is null (or NaN) before the run. List items are never removed.")
+    exclude_fields: list[str] = Field(
+        default_factory=list,
+        description="Keys removed before the run: a plain name is removed at any depth, a dotted path from the "
+        "dataset root (* for any key or index) only there, e.g. ['_links', 'meta', 'data.*.audit'].",
+    )
 
     # --- service: loading files -------------------------------------------
     max_file_mb: float = Field(200.0, gt=0, description="A bigger file is refused before it is read.")
@@ -328,16 +344,23 @@ def compact_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=_json_default)
 
 
+# Above this many characters a text is counted as characters / 4.  Every
+# budget the agent keeps (one tool result, the context) is far below it and
+# stays exact; only the size of a whole dataset is estimated, where
+# tokenising tens of megabytes cost seconds on every question.
+_EXACT_TOKENS_UP_TO = 400_000
+
+
 def estimate_tokens(value: Any) -> int:
     """Estimate how many tokens ``value`` costs.
 
-    Uses ``tiktoken`` (``cl100k_base``) when installed, otherwise characters / 4.
-    Estimates drive our own budgets only; the token numbers in the result come
-    from the provider, not from this estimate.
+    Uses ``tiktoken`` (``cl100k_base``) when installed, otherwise characters / 4,
+    as it also does for very long text.  Estimates drive our own budgets
+    only; the token numbers in the result come from the provider.
     """
     text = value if isinstance(value, str) else compact_json(value)
     encoder = _get_encoder()
-    if encoder is None:
+    if encoder is None or len(text) > _EXACT_TOKENS_UP_TO:
         return max(1, len(text) // 4)
     try:
         return len(encoder.encode(text, disallowed_special=()))
@@ -360,9 +383,26 @@ MISSING_TOKENS = {
     "not available", "not applicable", "unknown", "?", "#n/a", "#na",
 }
 CURRENCY_CHARS = "₹$€£¥₩₽¢₪₺"
+# The currency each symbol stands for, so "₹500" and "INR 500" count as one
+# currency and "$5" next to "₹5" is seen as a mix.
+_SYMBOL_CURRENCY = {
+    "₹": "INR", "$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY",
+    "₩": "KRW", "₽": "RUB", "¢": "¢", "₪": "ILS", "₺": "TRY",
+}
+# Currency codes written next to an amount: "INR 1,00,000", "500 USD",
+# "Rs. 5,000".  A space (or the dot of "Rs.") has to separate code and number,
+# so an id such as "EUR123" stays an id.
+_CURRENCY_CODES = (
+    "INR|USD|EUR|GBP|JPY|CNY|SGD|AED|CHF|AUD|CAD|HKD|SAR|QAR|KWD|BHD|OMR|ZAR|"
+    "NZD|SEK|NOK|DKK|MYR|THB|IDR|KRW|BRL|MXN|RUB|TRY|RS"
+)
+_CODE_BEFORE_RE = re.compile(rf"(?:({_CURRENCY_CODES})\s+|(RS\.)\s*)(.+)", re.IGNORECASE)
+_CODE_AFTER_RE = re.compile(rf"(.+?)\s+({_CURRENCY_CODES})\.?", re.IGNORECASE)
 TRUE_WORDS = {"true", "yes", "y", "t", "1"}
 FALSE_WORDS = {"false", "no", "n", "f", "0"}
 _THOUSANDS_RE = re.compile(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?")
+# Indian grouping: 1,00,000 (one lakh) and 12,34,567 - pairs before the last three.
+_INDIAN_THOUSANDS_RE = re.compile(r"[+-]?\d{1,2}(,\d{2})+,\d{3}(\.\d+)?")
 _SPACED_THOUSANDS_RE = re.compile(r"[+-]?\d{1,3}( \d{3})+(\.\d+)?")
 _ISO_DATE_RE = re.compile(
     r"\d{4}-\d{2}-\d{2}"
@@ -383,6 +423,8 @@ class NumberConversion:
         note: short remark when the text had to be cleaned, for example a
             currency symbol that was removed.
         reason: why it is missing or invalid, in words the LLM can pass on.
+        currency: the currency a symbol or code in the text named (``INR``,
+            ``USD``, ...), so a total over mixed currencies can be caught.
     """
 
     status: Literal["ok", "missing", "invalid"]
@@ -390,6 +432,7 @@ class NumberConversion:
     integral: bool = False
     note: str | None = None
     reason: str | None = None
+    currency: str | None = None
 
 
 def normalise_text(value: Any) -> str:
@@ -425,10 +468,13 @@ def to_number(value: Any) -> NumberConversion:
     ===========================  ====================================
     Value                        Result
     ===========================  ====================================
-    ``int`` / ``float``          used as is; ``NaN`` / ``inf`` invalid
+    ``int`` / ``float``          used as is; ``NaN`` missing, ``inf`` invalid
     ``"42"``, ``" -3.5 "``       number
     ``"1,234.56"``               1234.56, with a note
-    ``"$5"``, a currency symbol  5, with a note
+    ``"12,34,567"`` (Indian)     1234567, with a note
+    ``"$5"``, a currency symbol  5, with a note and ``currency``
+    ``"INR 1,00,000"``, ``"Rs. 500"``  the number, with a note and ``currency``
+    ``"5,000/-"``                5000
     ``"12%"``                    12, **not** 0.12, with a note
     ``"(500)"``                  -500 (accounting negative)
     ``"1.234,56"``               invalid: ambiguous decimal separator
@@ -452,10 +498,15 @@ def to_number(value: Any) -> NumberConversion:
     if isinstance(value, int):
         return NumberConversion("ok", Decimal(value), integral=True)
     if isinstance(value, float):
+        if math.isnan(value):
+            # pandas, and many APIs built on it, write "no value" as NaN.
+            return NumberConversion("missing", reason="missing value (NaN)")
         if not math.isfinite(value):
             return NumberConversion("invalid", reason="not a finite number")
         return NumberConversion("ok", Decimal(str(value)), integral=float(value).is_integer())
     if isinstance(value, Decimal):
+        if value.is_nan():
+            return NumberConversion("missing", reason="missing value (NaN)")
         if not value.is_finite():
             return NumberConversion("invalid", reason="not a finite number")
         return NumberConversion("ok", value, integral=value == value.to_integral_value())
@@ -472,37 +523,52 @@ def to_number(value: Any) -> NumberConversion:
         return NumberConversion("missing", reason=f"missing value ({raw!r})")
 
     notes: list[str] = []
-    text = raw
-    negative = False
+    currency: str | None = None
+    text, negative = _accounting_negative(raw)
 
-    if text.startswith("(") and text.endswith(")"):
-        text = text[1:-1].strip()
-        negative = True
-        notes.append("accounting negative")
+    code = _CODE_BEFORE_RE.fullmatch(text)
+    if code:
+        currency, text = (code.group(1) or code.group(2)), code.group(3)
+    else:
+        code = _CODE_AFTER_RE.fullmatch(text)
+        if code:
+            currency, text = code.group(2), code.group(1)
+    if code:
+        currency = currency.upper().rstrip(".")
+        currency = "INR" if currency == "RS" else currency
+        notes.append("currency code removed")
+        text = text.strip()
+        if not negative:
+            text, negative = _accounting_negative(text)
+    if negative:
+        notes.insert(0, "accounting negative")
+
+    if text.endswith("/-"):  # "5,000/-", the Indian way of closing an amount
+        text = text[:-2].strip()
 
     percent = text.endswith("%")
     if percent:
         text = text[:-1].strip()
 
-    if any(ch in CURRENCY_CHARS for ch in text):
+    symbols = [ch for ch in text if ch in CURRENCY_CHARS]
+    if symbols:
         text = "".join(ch for ch in text if ch not in CURRENCY_CHARS).strip()
         notes.append("currency symbol removed")
+        currency = currency or _SYMBOL_CURRENCY.get(symbols[0], symbols[0])
 
     if " " in text and _SPACED_THOUSANDS_RE.fullmatch(text):
         text = text.replace(" ", "")
         notes.append("thousand separators removed")
 
-    if "," in text and "." in text:
-        if text.rindex(",") > text.rindex("."):
+    if "," in text:
+        # Only real digit grouping is accepted - the 1,234,567 kind or the
+        # Indian 12,34,567 kind - so "1,5" or "1,2,3.5" is never guessed at.
+        if "." in text and text.rindex(",") > text.rindex("."):
+            return NumberConversion("invalid", reason=f"ambiguous number format (comma as decimal?) in {raw!r}")
+        if not (_THOUSANDS_RE.fullmatch(text) or _INDIAN_THOUSANDS_RE.fullmatch(text)):
             return NumberConversion("invalid", reason=f"ambiguous number format (comma as decimal?) in {raw!r}")
         text = text.replace(",", "")
         notes.append("thousand separators removed")
-    elif "," in text:
-        if _THOUSANDS_RE.fullmatch(text):
-            text = text.replace(",", "")
-            notes.append("thousand separators removed")
-        else:
-            return NumberConversion("invalid", reason=f"ambiguous number format (comma as decimal?) in {raw!r}")
 
     try:
         number = Decimal(text)
@@ -521,7 +587,16 @@ def to_number(value: Any) -> NumberConversion:
         number,
         integral=number == number.to_integral_value(),
         note="; ".join(notes) if notes else None,
+        currency=currency,
     )
+
+
+def _accounting_negative(text: str) -> tuple[str, bool]:
+    """``(500)`` is how accounts write -500: return the inside and the sign."""
+    text = text.strip()
+    if text.startswith("(") and text.endswith(")"):
+        return text[1:-1].strip(), True
+    return text, False
 
 
 def number_out(value: Decimal, prefer_int: bool = False) -> int | float:
@@ -639,6 +714,11 @@ def _contains(left: Any, right: Any, case_sensitive: bool) -> tuple[bool, str | 
     return False, "value is not text, a list or an object"
 
 
+def _is_null(value: Any) -> bool:
+    """``None``, or a float NaN - the way pandas writes "no value"."""
+    return value is None or (isinstance(value, float) and math.isnan(value))
+
+
 def compare_values(left: Any, op: str, right: Any = None, case_sensitive: bool = False) -> CompareOutcome:
     """Compare two values safely.
 
@@ -666,9 +746,9 @@ def compare_values(left: Any, op: str, right: Any = None, case_sensitive: bool =
     if op == "not_exists":
         return CompareOutcome(not present)
     if op == "is_null":
-        return CompareOutcome(not present or left is None)
+        return CompareOutcome(not present or _is_null(left))
     if op == "not_null":
-        return CompareOutcome(present and left is not None)
+        return CompareOutcome(present and not _is_null(left))
 
     if not present:
         return CompareOutcome(False, "missing", "field not present")
@@ -700,9 +780,9 @@ def compare_values(left: Any, op: str, right: Any = None, case_sensitive: bool =
             return high
         return CompareOutcome(low.matched and high.matched)
 
-    if left is None or right is None:
+    if _is_null(left) or right is None:
         if op in ("==", "!="):
-            same = left is None and right is None
+            same = _is_null(left) and right is None
             return CompareOutcome(same if op == "==" else not same)
         return CompareOutcome(False, "missing", "null value cannot be ordered")
 
@@ -939,9 +1019,12 @@ class SafeExpression:
         if abs(right) > _MAX_EXPONENT:
             raise ToolFailure("invalid_expression", f"exponent {right} is too large (limit {_MAX_EXPONENT})")
         try:
-            return Decimal(str(float(left) ** float(right)))
-        except (OverflowError, ValueError) as exc:
+            power = float(left) ** float(right)
+        except (OverflowError, ValueError, ZeroDivisionError) as exc:
             raise ToolFailure("invalid_expression", f"cannot compute the power: {exc}") from exc
+        if isinstance(power, complex):
+            raise ToolFailure("invalid_expression", "a negative number to a fractional power has no real value")
+        return Decimal(str(power))
 
     def _call(self, node: ast.Call, variables: Mapping[str, Any]) -> Decimal:
         name = node.func.id  # type: ignore[union-attr]
@@ -959,7 +1042,12 @@ class SafeExpression:
             return abs(values[0])
         if name == "round":
             digits = int(values[1]) if len(values) > 1 else 0
-            return values[0].quantize(Decimal(1).scaleb(-digits))
+            # Half up, as Excel and financial statements round: 2.5 -> 3,
+            # 12.345 -> 12.35.  Python's own round() would give 2 and 12.34.
+            try:
+                return values[0].quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+            except InvalidOperation as exc:
+                raise ToolFailure("invalid_expression", f"cannot round {values[0]} to {digits} places") from exc
         if name == "sqrt":
             if values[0] < 0:
                 raise ToolFailure("invalid_expression", "sqrt of a negative number")
@@ -1226,7 +1314,7 @@ class SchemaNode:
     __slots__ = (
         "label", "kinds", "seen", "children", "child_order", "examples", "distinct",
         "distinct_overflow", "num_min", "num_max", "len_min", "len_max", "items_total",
-        "keyed", "keys_sample", "total_keys", "hidden_keys", "flags", "sampled",
+        "keyed", "keys_sample", "total_keys", "hidden_keys", "hidden_names", "flags", "sampled",
     )
 
     def __init__(self, label: str):
@@ -1236,7 +1324,7 @@ class SchemaNode:
         self.children: dict[str, "SchemaNode"] = {}
         self.child_order: list[str] = []
         self.examples: list[Any] = []
-        self.distinct: set[Any] = set()
+        self.distinct: dict[Any, None] = {}
         self.distinct_overflow = False
         self.num_min: Decimal | None = None
         self.num_max: Decimal | None = None
@@ -1247,6 +1335,7 @@ class SchemaNode:
         self.keys_sample: list[str] = []
         self.total_keys = 0
         self.hidden_keys = 0
+        self.hidden_names: set[str] = set()
         self.flags: set[str] = set()
         self.sampled = False
 
@@ -1262,6 +1351,10 @@ class SchemaNode:
     def observe(self, value: Any) -> None:
         """Record one value seen at this place."""
         self.seen += 1
+        if isinstance(value, float) and not math.isfinite(value):
+            # NaN is how pandas writes "no value"; it has no place in a range.
+            self.kinds["null"] += 1
+            return
         kind = type_name(value)
         self.kinds[kind] += 1
         if isinstance(value, (dict, list)):
@@ -1277,7 +1370,7 @@ class SchemaNode:
         if len(self.examples) < 3 and value not in self.examples:
             self.examples.append(value)
         if not self.distinct_overflow:
-            self.distinct.add(value if isinstance(value, (str, int, float, bool)) else str(value))
+            self.distinct.setdefault(value if isinstance(value, (str, int, float, bool)) else str(value))
             if len(self.distinct) > 10:
                 self.distinct_overflow = True
                 self.distinct.clear()
@@ -1300,6 +1393,10 @@ class SchemaNode:
                 self.flags.add("numbers stored as text")
 
 
+_LATE_FIELD = "only in records past the sample"
+_HIDDEN_NAMES_KEPT = 5_000
+
+
 def build_schema(data: Any, sample_size: int = 500, max_keys: int = 50) -> SchemaNode:
     """Describe the shape of ``data``.
 
@@ -1307,7 +1404,9 @@ def build_schema(data: Any, sample_size: int = 500, max_keys: int = 50) -> Schem
     hit Python's recursion limit.  Long lists and big keyed
     collections are sampled: the counts reported are real, the field details
     come from the first ``sample_size`` items, and the node is marked as
-    sampled so the rendered schema says so.
+    sampled so the rendered schema says so.  The keys of the items past the
+    sample are still read, so a field that only later records have (bonds
+    after five hundred equities, say) is listed too, flagged as rare.
 
     Args:
         data: any JSON-like value (dict, list or scalar).
@@ -1316,7 +1415,14 @@ def build_schema(data: Any, sample_size: int = 500, max_keys: int = 50) -> Schem
     """
     root = SchemaNode("root")
     stack: list[tuple[SchemaNode, Any]] = [(root, data)]
-    while stack:
+    # (node of the items, the items past the sample), read once the sample
+    # is done, so the fields the sample showed are already known.
+    tails: list[tuple[SchemaNode, list[Any]]] = []
+    while stack or tails:
+        if not stack:
+            node, items = tails.pop()
+            _add_late_fields(node, items, max_keys, stack)
+            continue
         node, value = stack.pop()
         node.observe(value)
         if isinstance(value, dict):
@@ -1328,10 +1434,17 @@ def build_schema(data: Any, sample_size: int = 500, max_keys: int = 50) -> Schem
                 child = node.child("{*}")
                 if len(keys) > sample_size:
                     node.sampled = True
-                for key in keys[:sample_size]:
+                    tails.append((child, [value[key] for key in keys[sample_size:]]))
+                # Pushed last-first so they are read in data order: examples and
+                # value lists then follow the data.
+                for key in reversed(keys[:sample_size]):
                     stack.append((child, value[key]))
             else:
-                node.hidden_keys = max(node.hidden_keys, max(0, len(keys) - max_keys))
+                hidden = keys[max_keys:]
+                if hidden:
+                    node.hidden_keys = max(node.hidden_keys, len(hidden))
+                    room = _HIDDEN_NAMES_KEPT - len(node.hidden_names)
+                    node.hidden_names.update(str(key) for key in hidden[: max(0, room)])
                 for key in keys[:max_keys]:
                     stack.append((node.child(str(key)), value[key]))
         elif isinstance(value, list):
@@ -1339,9 +1452,36 @@ def build_schema(data: Any, sample_size: int = 500, max_keys: int = 50) -> Schem
                 child = node.child("[*]")
                 if len(value) > sample_size:
                     node.sampled = True
-                for item in value[:sample_size]:
+                    tails.append((child, value[sample_size:]))
+                for item in reversed(value[:sample_size]):
                     stack.append((child, item))
     return root
+
+
+def _add_late_fields(node: SchemaNode, items: list[Any], max_keys: int, stack: list) -> None:
+    """Add the fields that only the items past the sample have.
+
+    Only keys are read, so this stays cheap on a long list.  A new field is
+    described from its first value and flagged, so the model knows it is
+    rare rather than reading its single value as the whole story.
+    """
+    known = set(node.children) | node.hidden_names
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key, value in item.items():
+            label = str(key)
+            if label in known:
+                continue
+            known.add(label)
+            if len(node.children) >= max_keys:
+                node.hidden_keys += 1
+                if len(node.hidden_names) < _HIDDEN_NAMES_KEPT:
+                    node.hidden_names.add(label)
+                continue
+            child = node.child(label)
+            child.flags.add(_LATE_FIELD)
+            stack.append((child, value))
 
 
 def _kinds_text(node: SchemaNode) -> str:
@@ -1379,7 +1519,7 @@ def _summary_text(node: SchemaNode, parent_seen: int) -> str:
         more = f", +{count - 5} more" if count > 5 else ""
         parts.append(f"keyed collection of {count} records ({shown}{more})")
 
-    if parent_seen and node.seen < parent_seen:
+    if parent_seen and node.seen < parent_seen and _LATE_FIELD not in node.flags:
         parts.append(f"in {node.seen}/{parent_seen}")
 
     numeric = node.num_min is not None
@@ -1391,7 +1531,9 @@ def _summary_text(node: SchemaNode, parent_seen: int) -> str:
         and not numeric
     )
     if listable:
-        values = sorted((str(value) for value in node.distinct), key=str.lower)
+        # In the order the data has them, not sorted: the values of two fields
+        # of the same records (ids and names) then line up with each other.
+        values = [str(value) for value in node.distinct]
         parts.append("values: " + " | ".join(values))
     elif numeric:
         low, high = number_out(node.num_min, True), number_out(node.num_max, True)
@@ -1677,20 +1819,98 @@ def plain_fields(record: Any) -> list[str]:
     return [str(key) for key, value in record.items() if not isinstance(value, (dict, list))]
 
 
+def prepare_data(data: Any, drop_nulls: bool = False, exclude: Sequence[str] = ()) -> tuple[Any, dict[str, Any]]:
+    """A copy of ``data`` without null fields and without excluded keys.
+
+    API responses carry fields that are always null and whole sections no
+    question needs (links, audit trails, paging metadata).  Removing them once,
+    before the run, keeps them out of the schema and out of every tool result.
+    Only object keys are removed, never list items, so a position in a list
+    keeps its meaning.  The caller's data is left untouched.
+
+    Args:
+        data: any JSON-like value.
+        drop_nulls: remove keys whose value is ``None`` or a float NaN.
+        exclude: key names, removed at any depth, or dotted paths from the
+            root where ``*`` matches any key or index, removed only there.
+
+    Returns:
+        The new data, and ``{"null_fields": n, "excluded": {entry: n}}`` for
+        what was removed (empty when nothing was asked for).
+    """
+    names = {str(item) for item in exclude if "." not in str(item)}
+    patterns = [str(item).split(".") for item in exclude if "." in str(item)]
+    if not drop_nulls and not names and not patterns:
+        return data, {}
+    null_fields = 0
+    excluded: Counter = Counter()
+    holder: list[Any] = [None]
+    # (container to write into, slot in it, value to copy, path - only kept when a pattern needs it)
+    stack: list[tuple[Any, Any, Any, tuple]] = [(holder, 0, data, ())]
+    while stack:
+        parent, slot, value, path = stack.pop()
+        if isinstance(value, dict):
+            copy: dict[Any, Any] = {}
+            parent[slot] = copy
+            for key, item in value.items():
+                child_path = path + (key,) if patterns else ()
+                if str(key) in names:
+                    excluded[str(key)] += 1
+                    continue
+                matched = next((".".join(p) for p in patterns if _path_matches(p, child_path)), None)
+                if matched:
+                    excluded[matched] += 1
+                    continue
+                if drop_nulls and _is_null(item):
+                    null_fields += 1
+                    continue
+                copy[key] = None  # holds the key's place, so the order stays as it was
+                stack.append((copy, key, item, child_path))
+        elif isinstance(value, list):
+            items: list[Any] = [None] * len(value)
+            parent[slot] = items
+            for index, item in enumerate(value):
+                stack.append((items, index, item, path + (index,) if patterns else ()))
+        else:
+            parent[slot] = value
+    return holder[0], {"null_fields": null_fields, "excluded": dict(excluded)}
+
+
+def _path_matches(pattern: Sequence[str], path: Sequence[Any]) -> bool:
+    """Does a dotted exclude pattern (``data.*.audit``) name exactly this path?"""
+    return len(pattern) == len(path) and all(
+        part == "*" or part == str(element) for part, element in zip(pattern, path)
+    )
+
+
 # ---------------------------------------------------------------------------
 # 10. The data store
 # ---------------------------------------------------------------------------
+
+# get_schema describes this many keys of one object, so a field past
+# schema_max_keys (which only keeps the system prompt small) can still be found.
+_FULL_SCHEMA_KEYS = 1000
 
 
 class Dataset:
     """One dataset held in memory, with its schema and search index built on demand."""
 
-    def __init__(self, name: str, data: Any, config: JsonAgentConfig, source: str | None = None):
+    def __init__(
+        self,
+        name: str,
+        data: Any,
+        config: JsonAgentConfig,
+        source: str | None = None,
+        removed: Mapping[str, Any] | None = None,
+    ):
         self.name = name
         self.data = data
         self.config = config
         self.source = source
+        # What prepare_data took out before the run, for the debug output.
+        self.removed = dict(removed or {})
         self._schema: SchemaNode | None = None
+        self._full_schema: SchemaNode | None = None
         self._index: SearchIndex | None = None
         self._tokens: int | None = None
 
@@ -1706,6 +1926,25 @@ class Dataset:
         return self._schema
 
     @property
+    def full_schema(self) -> SchemaNode:
+        """The shape ``get_schema`` reads: every key of a wide object.
+
+        The system prompt keeps to ``schema_max_keys`` per object and says how
+        many keys it left out; this is where the model then finds them.  When
+        nothing was left out it is the same tree.
+        """
+        if self._full_schema is None:
+            if self.config.schema_max_keys >= _FULL_SCHEMA_KEYS or not _has_hidden_keys(self.schema):
+                self._full_schema = self.schema
+            else:
+                self._full_schema = build_schema(
+                    self.data,
+                    sample_size=self.config.schema_sample_size,
+                    max_keys=_FULL_SCHEMA_KEYS,
+                )
+        return self._full_schema
+
+    @property
     def index(self) -> SearchIndex:
         """The search index of this dataset, built on the first search."""
         if self._index is None:
@@ -1719,9 +1958,14 @@ class Dataset:
             self._tokens = estimate_tokens(self.data)
         return self._tokens
 
-    def schema_text(self, token_budget: int | None = None, max_depth: int = 6) -> str:
+    def schema_text(self, token_budget: int | None = None, max_depth: int | None = None) -> str:
         """The schema as the text shown in the system prompt."""
-        return render_schema(self.schema, f'dataset "{self.name}"', max_depth=max_depth, token_budget=token_budget)
+        return render_schema(
+            self.schema,
+            f'dataset "{self.name}"',
+            max_depth=max_depth or self.config.schema_max_depth,
+            token_budget=token_budget,
+        )
 
     def record_count(self) -> int | None:
         """Number of records, when the dataset is a list or a keyed collection."""
@@ -1754,6 +1998,17 @@ def short_tokens(count: int) -> str:
     return str(count)
 
 
+def _has_hidden_keys(root: SchemaNode) -> bool:
+    """Did the schema leave out any key of a wide object?"""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.hidden_keys:
+            return True
+        stack.extend(node.children.values())
+    return False
+
+
 class DataStore:
     """All datasets of one run, plus the results saved by ``save_as``.
 
@@ -1765,10 +2020,17 @@ class DataStore:
             raise ToolFailure("invalid_argument", "no data was given to the agent")
         self.config = config
         self._lock = threading.Lock()
-        self.datasets: dict[str, Dataset] = {
-            name: value if isinstance(value, Dataset) else Dataset(name, value, config)
-            for name, value in datasets.items()
-        }
+        self.datasets: dict[str, Dataset] = {}
+        for name, value in datasets.items():
+            if isinstance(value, Dataset) and value.name == name:
+                self.datasets[name] = value  # already prepared, with its schema and index
+            elif isinstance(value, Dataset):
+                self.datasets[name] = Dataset(name, value.data, config, value.source, value.removed)
+            else:
+                self.datasets[name] = make_dataset(name, value, config)
+        # The datasets the caller gave.  save_as may never replace one: every
+        # later call on that name would silently read the saved rows instead.
+        self.given = {normalise_text(name) for name in self.datasets}
 
     @property
     def names(self) -> list[str]:
@@ -1804,12 +2066,28 @@ class DataStore:
 
         ``query_records`` and ``join_records`` accept a ``save_as`` name, so
         a multi-step analysis can filter, save, and then aggregate the saved
-        rows without pushing them through the LLM.
+        rows without pushing them through the LLM.  A name the caller gave a
+        dataset is refused; an earlier saved result may be replaced.
         """
+        if normalise_text(name) in self.given:
+            raise ToolFailure(
+                "invalid_argument",
+                f"{name!r} is one of the given datasets, so save_as cannot replace it",
+                hint="choose a new name for save_as",
+            )
         dataset = Dataset(name, rows, self.config, source="saved result")
         with self._lock:
             self.datasets[name] = dataset
         return dataset
+
+
+def make_dataset(name: str, data: Any, config: JsonAgentConfig, source: str | None = None) -> Dataset:
+    """A :class:`Dataset`, with the config's ``drop_null_fields`` and
+    ``exclude_fields`` applied once, before anything reads it."""
+    removed: dict[str, Any] = {}
+    if config.drop_null_fields or config.exclude_fields:
+        data, removed = prepare_data(data, config.drop_null_fields, config.exclude_fields)
+    return Dataset(name, data, config, source=source, removed=removed)
 
 
 def _suggest(wanted: str, options: Sequence[str]) -> str:

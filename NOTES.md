@@ -553,3 +553,147 @@ json.dumps([T.build_tool_definitions(P.TOOL_DESCRIPTIONS),
 They need no network. After a prompt change, run `tests/question_set.py` as
 well: it needs a live model, and it is the only thing that measures whether the
 wording got better or worse.
+
+---
+
+## 13. Fixes for finance use (2026-12-29)
+
+The module is going behind a relationship-manager assistant that answers from
+finance data, much of it nested JSON from APIs. A review found places where an
+answer could be confidently wrong, a server could stall, or data was changed
+without a word. Each was reproduced first, then fixed; every row below has a
+test in `tests/test_json_agent_fixes.py` that fails on the code before the fix
+(checked against the previous commit: 0/25 pass there, 25/25 now).
+
+### Wrong figures
+
+| Was | Now | Where |
+|---|---|---|
+| `"1,00,000"` and `"12,34,567"` (Indian grouping) were invalid, so a total silently left out every amount of a lakh or more (144,999 reported for 1,479,566) | read as numbers, like `"1,234,567"` | `to_number`, `_INDIAN_THOUSANDS_RE` |
+| `"INR 1,036,920"`, `"Rs. 5,000/-"` were invalid | read, with the currency kept on the conversion; `"EUR123"` stays an id (a space must separate code and number) | `to_number` |
+| a total over `"₹…"` and `"USD …"` values was added up without a word | the aggregate says the values name different currencies | `FilterReport.currencies`, `tool_aggregate` |
+| `save_as` with `limit=5` saved every matching row: a later sum over "top5" covered all 1,000 (499,500 instead of 4,985) | an explicit `limit` / `offset` saves exactly that window; rows are saved whole, not as stubs; a given dataset cannot be overwritten | `ToolBox._save_rows`, `DataStore.save` |
+| `group_by` split `Equity` / `equity` / `Equity ` into three groups while filters treated them as one | one identity rule for groups, distinct and value_counts, with a note when spellings were merged; objects compared whole, not by their first 60 characters | `_group_identity` |
+| `round()` was banker's rounding (12.345 -> 12.34) | half up, as Excel (12.35) | `SafeExpression._call` |
+
+### Verification that meant what it says
+
+| Was | Now |
+|---|---|
+| an answer with no `key_values` was `verified=True` whatever its text said | figures in the answer text count too; years, days of written dates, row numbers and the question's own numbers are not figures; no extra LLM call for the text check |
+| a key value written `"INR 987,654"` was skipped by the check | every figure inside a formatted value is checked |
+| a delegated answer always failed the check (the sub-agents' tools are in their own toolboxes) and cost a retry whose note told the model its correct numbers were unsourced | the sub-agents' evidence is carried up and counts (`JsonAgentResult._evidence`, `_RunState.sub_evidence`) |
+| rounding a figure to the decimals shown (`19.1%` for 19.1234) failed the check | allowed, at the precision the figure is written with |
+
+### Availability
+
+| Was | Now |
+|---|---|
+| a run cut off by the time limit during an LLM call never gave its limiter slot back; after `max_concurrent_llm_calls` such runs no call of the service could start | `_call_llm` settles on cancellation; `settle` is idempotent |
+| the limiter used asyncio primitives tied to one event loop while `ask()` from a thread pool runs a loop per thread | one thread lock and an in-flight counter; no loop-bound state |
+| a raw Anthropic client was rejected (the user's `test.py` failed after loading its file) | `AnthropicClientAdapter`, recognised by `messages.create`; the service checks the LLM at construction |
+| a parent time-out during delegation threw away the sub-tasks that had finished; each sub-agent had the full time limit | sub-agents get the time left minus a consolidation reserve; finished tasks are kept in the run state and in the fallback answer |
+| NaN in JSONL or in-memory data (pandas `to_dict`) crashed the schema with `decimal.InvalidOperation`; a JSON file over 5M characters with NaN was rejected by orjson | NaN is "missing" everywhere; orjson failures fall back to the built-in parser |
+| an upload or a DataFrame passed directly, or in a list, was iterated (lines / column names) | recognised as one source wherever it appears; an async `UploadFile` gets a clear error |
+| every question re-counted tokens and rebuilt the schema of every dataset (3.5 s per question on 31 MB); `aask` did its loading on the event loop | `Dataset` objects are cached with the file; whole-dataset token counts above 400k characters are estimated; loading and prompt building run in worker threads |
+| the load cache grew without bound and ignored the name the same file was asked for under | LRU (`cache_size`, default 16), keyed with the name |
+
+### Data changed without a word
+
+| Was | Now |
+|---|---|
+| a CSV written with `", "` lost the leading zeros of ids (`00123` -> 123) and split quoted fields | `skipinitialspace`, and the id check runs on trimmed text |
+| headers `A, A, A_2` produced two columns named `A_2`, one overwriting the other | made-up names never take a name another column has |
+| cells past the header (often an unquoted `1,200`) vanished and shifted the row silently | reported with their row numbers |
+| formula cells never calculated by Excel read as empty with no warning, though a comment promised one | counted from the sheet XML and reported; dropped empty columns are named |
+| none of these warnings reached the model | a short "Loading notes" block goes into the system prompt |
+
+### Reading nested data
+
+| Was | Now |
+|---|---|
+| keys past `schema_max_keys` were unreachable: the hint said "use get_schema", which used the same truncated schema | `get_schema` reads `Dataset.full_schema` (up to 1,000 keys per object) |
+| a field present only in records past the sample was missing from the schema | the keys of later records are read and such fields listed, flagged as rare |
+| text over 400 characters could never be read whole | `max_text_chars` in the config, `max_chars` on `get_values` |
+| `query_records` rows were always depth 1 | `depth` parameter |
+| `_fit` reported "31 of 31" after dropping 9 requested paths, and "126 of 126" for 300 groups that could not be paged | true totals, the left-out paths listed, `offset` on `aggregate`, at least one item always shown, schema text cut by lines |
+| no way to keep always-null fields or API envelopes out of the run | `drop_null_fields`, `exclude_fields`, applied once per dataset by `prepare_data` without touching the caller's objects |
+| sorting by a date before 1970 raised `OSError` on Windows | epoch arithmetic instead of `datetime.timestamp()` |
+
+Model-facing text changed in four places: the descriptions of `get_values`
+and `query_records`, the new `depth` / `max_chars` / `offset` arguments, and
+the `save_as` description - each to say what the tool now does.  The prompt
+blocks are unchanged.
+
+---
+
+## 14. Live test on real client data (2026-12-29)
+
+The agent was run through the Claude gateway on a 1.76 MB nested portfolio
+file - 3 clients x 4 portfolios, each with holdings, transactions, allocations,
+performance and risk statistics - with 15 relationship-manager questions. Every
+answer was compared, figure by figure and name by name, with values computed
+straight from the file. Each row below was found that way, fixed, and run again.
+
+| Found | Fix | Where |
+|---|---|---|
+| Nested rows had no owner: a client-wise breakup took one call per client, and the model matched array positions by hand - it swapped two clients' figures, and once ran out of time rebuilding the mapping | rows carry the id fields of the records above them (`client_id`, `portfolio_id`) - in `where`, `group_by`, and in every row returned or saved, `select` or not | `collect_rows`, `_parent_ids`, `_record` |
+| Names paired with the wrong figures: the schema listed a field's values sorted, so `CL-001 \| CL-002 \| CL-003` sat beside `Aarav Mehta \| Kabir Iyer \| Nisha Rao`, and a portfolio was credited to the wrong client | values are listed in data order, so two fields of the same records line up; B3: a name goes with a figure only from the same row or a matched id | `build_schema`, B3 |
+| Separate `get_values` lists lined up by position swapped two portfolios' rows | `get_values` notes when several requests read fields of the same records and points to `query_records` | `tool_get_values` |
+| A `search` match said whose it was only by position (`clients[1]`); a run of the S1 question credited a sold position to the wrong client | search matches name the id fields of the records above them (`client_id`, `portfolio_id`) | `_identity_of` |
+| `current_price` matched "curr", so every total warned of mixed currencies | unit fields matched as whole words | `_looks_like_unit_field` |
+| A figure in the answer text that no tool returned was reported but never corrected | it gets the run's one retry; tools stay open so the model can check it with `calculate` (forcing `final_answer` there had it swap a right 38.44% for a guessed 37.4%) | `_accept_answer` |
+| "49 of 126 holdings", read from a tool's `page.total` / `stats`, was flagged as unsourced | counts a tool reports beside its data count as returned | `_number_sources` |
+| Schema-summary numbers had been accepted as read; the model then described records it never fetched | not accepted: a figure comes from a tool call in this run (schema ranges describe a field, and on big lists come from a sample) | `_verify`, `_unsourced_in_text` |
+| "₹65M", "₹5.17M" were never checked (the suffix hid them); "₹33.51 lakh" was always flagged | figures with a scale word - K, lakh, crore, M / Mn, Bn - are checked at that size, rounding included | `_SCALES`, `_written_value` |
+| "shares" counted a REIT | B2: a word that names a kind of record is a filter | B2 |
+| Business words against developer field names: `search(["profit"])` finds nothing, `["profit", "pnl"]` finds `unrealized_pnl` | B2 rule 2: translate the question into the schema's names, and search with the field-name forms too | B2, `search` |
+| `terms` sent as a string, `assumptions` as objects | accepted | `SearchArgs`, `FinalAnswerArgs` |
+
+**Your own instructions.** `JsonAgentService(instructions=...)` applies to every
+question; `ask(..., instructions=...)` / `aask` add to it for one. `JsonAgent`
+and `create_json_agent` take the same argument. They go after the static
+prompt under their own heading, reach the sub-agents, and cannot relax the
+rules on numbers. They are the place for definitions the data does not state -
+which fields make up a total, what "profit" means for this book.
+
+**Prompt versions.** `PROMPT_VERSION` 2.3; B2 2.2, B3 2.1.
+
+**Tried and taken out.** "A breakdown must add up to its total row" was put in
+B2 and then in B10; in neither place did the model check the sum, so it was
+removed rather than left as text that does nothing. The case it was for - a
+P&L table that listed a fee the total already holds inside cost basis, or left
+out two of its parts - is a data definition the file does not state. Passed as
+`instructions` ("total_pnl = realized + unrealized + dividends + interest -
+management fees; transaction fees are inside cost basis"), the table added up
+exactly in both runs, in 3-4 calls.
+
+**Result.** In the last run all 15 questions were answered and 14 verified, and
+every headline figure and every client / portfolio attribution matched the
+file. The client-wise breakup that at the start took 10 calls and 301 s, with
+two clients' figures swapped, took 8 calls and 142 s, exact.
+
+**What the checks still cannot catch.**
+- A right figure next to the wrong name or claim: names are not checked. The
+  parent ids, the data-ordered schema and B3 make it rarer, not impossible.
+- Counts of 20 or less in the text ("4 of 12"): small numbers sit in most tool
+  results anyway, so matching cannot tell a wrong one. B2 rule 8 asks for them
+  from a tool.
+- Words for arithmetic ("more than double", "nearly five times").
+- The order of rows the model sorted itself (two rows of a twelve-row ranking
+  came out swapped in the last run).
+- Which fields make up a total, when the data does not say: give it in
+  `instructions`.
+
+**The LLM client's own timeout.** One gateway call hung for 300 s and the run
+ended `partial`. A synchronous client runs in a worker thread that the
+agent's time limit cannot stop, so set the client's timeout below
+`timeout_seconds` (`Anthropic(..., timeout=120, max_retries=1)`); with it, the
+same question answered in 23 s.
+
+**Rate limits are per deployment.** The defaults (180 requests and 180,000
+tokens a minute) are 90% of a gpt-5.4-mini quota. On Claude, the S1 question
+widened to sold positions spent 75 s of its 300 s waiting on that limiter
+(16 calls, 402k tokens, every call resending the conversation) and ended
+`partial`. Set `requests_per_minute` / `tokens_per_minute` from the Claude
+deployment's own quota, and give heavy questions a longer `timeout_seconds`.

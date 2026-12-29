@@ -29,6 +29,7 @@ from .json_agent_core import (
     run_json_agent,
 )
 from .json_agent_llm import (
+    AnthropicClientAdapter,
     CallableAdapter,
     LlmAdapter,
     LlmError,
@@ -40,7 +41,7 @@ from .json_agent_llm import (
     verify_llm,
 )
 from .json_agent_tools import ToolBox
-from .json_agent_data import ToolResult
+from .json_agent_data import ToolResult, prepare_data
 
 __all__ = [
     "JsonAgent",
@@ -52,10 +53,12 @@ __all__ = [
     "ToolResult",
     "create_json_agent",
     "run_json_agent",
+    "prepare_data",
     # Bringing your own LLM.
     "verify_llm",
     "LlmAdapter",
     "LlmError",
+    "AnthropicClientAdapter",
     "CallableAdapter",
     "TextLlmAdapter",
     "to_anthropic",

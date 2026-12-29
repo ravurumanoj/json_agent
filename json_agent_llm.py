@@ -10,10 +10,10 @@ What is inside:
 
 1.  Run measurements   - the token, call and timing models that end up in
     ``result.usage`` and ``result.debug``.
-2.  LLM adapters       - three of them, behind one small interface:
-    a LangChain chat model, an OpenAI-compatible client, or any text-only
-    LLM.  ``detect_adapter`` picks one by looking at which methods the
-    object has, in that order.
+2.  LLM adapters       - one small interface in front of a LangChain chat
+    model, an OpenAI-compatible client, an Anthropic client, your own
+    function, or any text-only LLM.  ``detect_adapter`` picks one by looking
+    at which methods the object has.
 3.  Message shapes     - ``to_anthropic`` / ``to_langchain`` and their
     counterparts, so writing your own LLM function is only the call.
 4.  ``RateLimiter``    - requests, tokens and concurrent calls per minute,
@@ -32,6 +32,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -51,6 +52,7 @@ __all__ = [
     "ToolCallRequest",
     "LangChainAdapter",
     "OpenAIClientAdapter",
+    "AnthropicClientAdapter",
     "TextLlmAdapter",
     "CallableAdapter",
     "to_reply",
@@ -623,6 +625,63 @@ def _as_int(value: Any) -> int | None:
         return None
 
 
+class AnthropicClientAdapter(LlmAdapter):
+    """An Anthropic client - ``anthropic.Anthropic`` or ``AsyncAnthropic``,
+    direct or through a gateway - or anything with the same ``messages.create``.
+
+    The messages and tools are converted with :func:`to_anthropic` and the
+    reply is read back with :func:`from_anthropic`, so the SDK is never
+    imported; the caller's client, auth, base URL and headers are used as
+    they are.  The API requires ``max_tokens``; to change it, pass an adapter
+    of your own instead of the client::
+
+        llm = AnthropicClientAdapter(client, "claude-sonnet-4-6", max_tokens=16000)
+    """
+
+    kind = "anthropic_client"
+
+    def __init__(self, client: Any, model: str | None, max_tokens: int = 8192):
+        if not model:
+            raise ValueError(
+                "an Anthropic client needs the model name, e.g. "
+                "JsonAgentService(llm=client, model='claude-sonnet-4-6')"
+            )
+        self.client = client
+        self.model_name = model
+        self.max_tokens = max_tokens
+        self.is_async = type(client).__name__.lower().startswith("async")
+
+    def _payload(self, messages: list[dict], tools: list[dict], tool_choice: Any) -> dict:
+        # response_format has no Anthropic counterpart: the compaction prompts
+        # that use it also ask for JSON in words, and the reply is parsed leniently.
+        payload = to_anthropic(messages, tools, tool_choice)
+        payload["model"] = self.model_name
+        payload["max_tokens"] = self.max_tokens
+        return payload
+
+    def complete(
+        self, messages: list[dict], tools: list[dict], tool_choice: Any = None, response_format: Any = None
+    ) -> LlmReply:
+        if self.is_async:
+            raise LlmError("an async client was used on the sync path; call arun() instead")
+        try:
+            response = self.client.messages.create(**self._payload(messages, tools, tool_choice))
+        except Exception as exc:
+            raise classify_llm_error(exc) from exc
+        return to_reply(from_anthropic(response))
+
+    async def acomplete(
+        self, messages: list[dict], tools: list[dict], tool_choice: Any = None, response_format: Any = None
+    ) -> LlmReply:
+        if not self.is_async:
+            return await super().acomplete(messages, tools, tool_choice, response_format)
+        try:
+            response = await self.client.messages.create(**self._payload(messages, tools, tool_choice))
+        except Exception as exc:
+            raise classify_llm_error(exc) from exc
+        return to_reply(from_anthropic(response))
+
+
 class TextLlmAdapter(LlmAdapter):
     """Any LLM that only takes text and returns text.
 
@@ -853,7 +912,7 @@ _NO_ADAPTER = """cannot tell how to call an LLM of type {kind}.
 
 Pass one of:
   * your own function - works with any SDK, and the way to use one we do not
-    recognise (Anthropic, Bedrock, Gemini, a company gateway):
+    recognise (Bedrock, Gemini, a company gateway):
 
         def my_llm(messages, tools, tool_choice=None, response_format=None) -> dict:
             ...                       # your client, your auth, your retries
@@ -861,6 +920,7 @@ Pass one of:
 
   * a LangChain chat model      (has bind_tools + invoke)
   * an OpenAI-compatible client (has chat.completions.create), with model=...
+  * an Anthropic client         (has messages.create), with model=...
   * a text-only model: anything callable with one string, or with an invoke /
     predict / complete / generate method.  To drive one that has none of
     those, wrap it yourself: TextLlmAdapter(llm)
@@ -874,12 +934,13 @@ def detect_adapter(llm: Any, model: str | None = None) -> LlmAdapter:
     """Work out what kind of LLM object was passed in.
 
     The order is an adapter the caller built, their own function, a LangChain
-    chat model, an OpenAI-compatible client, then a text-only model.  Nothing
-    is imported: we only look at what the object is and which methods it has.
+    chat model, an OpenAI-compatible client, an Anthropic client, then a
+    text-only model.  Nothing is imported: we only look at what the object is
+    and which methods it has.
 
     An object matching none of them raises here.  It used to be driven as a
     text-only model, which failed several calls later with a message about the
-    wrong thing; a raw Anthropic or Bedrock client lands exactly there.
+    wrong thing; a raw Bedrock client lands exactly there.
     """
     if isinstance(llm, LlmAdapter):
         return llm
@@ -890,6 +951,8 @@ def detect_adapter(llm: Any, model: str | None = None) -> LlmAdapter:
     chat = getattr(llm, "chat", None)
     if chat is not None and hasattr(getattr(chat, "completions", None), "create"):
         return OpenAIClientAdapter(llm, model)
+    if callable(getattr(getattr(llm, "messages", None), "create", None)):
+        return AnthropicClientAdapter(llm, model)
     # A text-only model is recognised, not guessed: it is either callable with
     # one argument or has a method that takes a prompt.
     if callable(llm) or any(callable(getattr(llm, name, None)) for name in _TEXT_METHODS):
@@ -1006,10 +1069,7 @@ def to_anthropic(messages: list[dict], tools: list[dict] | None = None, tool_cho
             }
             # Results of calls made in parallel belong in one user turn;
             # splitting them teaches the model to stop calling in parallel.
-            if chat and chat[-1]["role"] == "user" and isinstance(chat[-1]["content"], list):
-                chat[-1]["content"].append(block)
-            else:
-                chat.append({"role": "user", "content": [block]})
+            _append_turn(chat, "user", [block])
 
         elif role == "assistant" and message.get("tool_calls"):
             blocks: list[dict] = []
@@ -1024,10 +1084,10 @@ def to_anthropic(messages: list[dict], tools: list[dict] | None = None, tool_cho
                         "input": json.loads(call["function"]["arguments"] or "{}"),
                     }
                 )
-            chat.append({"role": "assistant", "content": blocks})
+            _append_turn(chat, "assistant", blocks)
 
         elif message.get("content"):
-            chat.append({"role": role, "content": message["content"]})
+            _append_turn(chat, role, message["content"])
 
     payload: dict[str, Any] = {"messages": chat}
     if system:
@@ -1046,6 +1106,22 @@ def to_anthropic(messages: list[dict], tools: list[dict] | None = None, tool_cho
         # there instead and let the prompt ask for the tool by name.
         payload["tool_choice"] = {"type": "tool", "name": tool_choice["function"]["name"]}
     return payload
+
+
+def _append_turn(chat: list[dict], role: str, content: Any) -> None:
+    """Add a turn, joining it to the previous one when the role is the same.
+
+    Anthropic expects user and assistant turns to alternate, while the agent
+    adds its notes and status line as a user message of their own right after
+    the tool results.  Joined, the tool results come first, as required.
+    """
+    if chat and chat[-1]["role"] == role:
+        previous = chat[-1]["content"]
+        blocks = previous if isinstance(previous, list) else [{"type": "text", "text": previous}]
+        extra = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        chat[-1]["content"] = blocks + extra
+    else:
+        chat.append({"role": role, "content": content})
 
 
 def from_anthropic(response: Any) -> dict:
@@ -1167,6 +1243,11 @@ class RateLimiter:
     Tokens are *reserved* before a call with an estimate and corrected
     afterwards with the real usage, because the provider counts the whole
     prompt, not only what we send new.
+
+    Safe across threads and event loops: ``ask()`` from a thread pool runs
+    each question on a loop of its own, and all of them share this limiter.
+    Every reservation is handed back with :meth:`settle`, cancelled calls
+    included, so a time-out can never use up a slot for good.
     """
 
     def __init__(self, requests_per_minute: int = 180, tokens_per_minute: int = 180_000, max_concurrent: int = 10):
@@ -1174,22 +1255,14 @@ class RateLimiter:
         self.tokens_per_minute = tokens_per_minute
         self.max_concurrent = max_concurrent
         self._requests: deque[float] = deque()
-        self._tokens: deque[list[float]] = deque()  # [timestamp, tokens]
-        self._lock: asyncio.Lock | None = None
-        self._semaphore: asyncio.Semaphore | None = None
-        self._loop: Any = None
+        self._tokens: deque[list] = deque()  # [timestamp, tokens, still holds a slot]
+        # A plain thread lock, held for bookkeeping only and never across an
+        # await - asyncio locks and semaphores belong to one event loop.
+        self._guard = threading.Lock()
+        self._in_flight = 0
         self._slow_until = 0.0
         self.waits = 0
         self.wait_seconds = 0.0
-
-    def _for_loop(self) -> tuple[asyncio.Lock, asyncio.Semaphore]:
-        """asyncio primitives belong to one loop, so rebuild them if it changed."""
-        loop = asyncio.get_running_loop()
-        if self._loop is not loop or self._lock is None or self._semaphore is None:
-            self._loop = loop
-            self._lock = asyncio.Lock()
-            self._semaphore = asyncio.Semaphore(self.max_concurrent)
-        return self._lock, self._semaphore
 
     def _prune(self, now: float) -> None:
         while self._requests and now - self._requests[0] >= 60:
@@ -1197,37 +1270,47 @@ class RateLimiter:
         while self._tokens and now - self._tokens[0][0] >= 60:
             self._tokens.popleft()
 
-    async def reserve(self, estimated_tokens: int) -> list[float]:
-        """Wait until there is room, then book one request and its tokens."""
-        lock, semaphore = self._for_loop()
-        await semaphore.acquire()
+    async def reserve(self, estimated_tokens: int) -> list:
+        """Wait until there is room, then book one call, one request and its tokens."""
         while True:
-            async with lock:
+            with self._guard:
                 now = time.monotonic()
                 self._prune(now)
                 used = sum(entry[1] for entry in self._tokens)
+                room_for_call = self._in_flight < self.max_concurrent
                 room_for_requests = len(self._requests) < self.requests_per_minute
                 room_for_tokens = used + estimated_tokens <= self.tokens_per_minute or not self._tokens
-                if now >= self._slow_until and room_for_requests and room_for_tokens:
+                in_quota = now >= self._slow_until and room_for_requests and room_for_tokens
+                if in_quota and room_for_call:
+                    self._in_flight += 1
                     self._requests.append(now)
-                    reservation = [now, float(estimated_tokens)]
+                    reservation = [now, float(estimated_tokens), True]
                     self._tokens.append(reservation)
                     return reservation
-                oldest = min(
-                    [entry for entry in (self._requests[0] if self._requests else None, self._tokens[0][0] if self._tokens else None) if entry is not None],
-                    default=now,
-                )
-                wait = max(0.05, min(60 - (now - oldest), 5.0), self._slow_until - now)
-            self.waits += 1
-            self.wait_seconds += wait
+                if in_quota:
+                    # Only the cap on calls at the same time is full; one of
+                    # them finishes soon.  Not a wait for the quota.
+                    wait = 0.05
+                else:
+                    oldest = min(
+                        [entry for entry in (self._requests[0] if self._requests else None, self._tokens[0][0] if self._tokens else None) if entry is not None],
+                        default=now,
+                    )
+                    wait = max(0.05, min(60 - (now - oldest), 5.0), self._slow_until - now)
+                    self.waits += 1
+                    self.wait_seconds += wait
             await asyncio.sleep(wait)
 
-    def settle(self, reservation: list[float], actual_tokens: int) -> None:
-        """Replace the estimate with what the call really used."""
-        reservation[1] = float(actual_tokens or reservation[1])
-        semaphore = self._semaphore
-        if semaphore is not None:
-            semaphore.release()
+    def settle(self, reservation: list, actual_tokens: int) -> None:
+        """Replace the estimate with what the call really used, and free its slot.
+
+        Calling it twice for one reservation frees the slot only once.
+        """
+        with self._guard:
+            reservation[1] = float(actual_tokens or reservation[1])
+            if len(reservation) > 2 and reservation[2]:
+                reservation[2] = False
+                self._in_flight = max(0, self._in_flight - 1)
 
     def note_headers(self, headers: Mapping[str, Any] | None) -> None:
         """Slow down early when the provider says little quota is left."""
@@ -1235,10 +1318,11 @@ class RateLimiter:
             return
         remaining_tokens = headers.get("remaining_tokens")
         remaining_requests = headers.get("remaining_requests")
-        if isinstance(remaining_tokens, int) and remaining_tokens < self.tokens_per_minute * 0.1:
-            self._slow_until = max(self._slow_until, time.monotonic() + 1.0)
-        if isinstance(remaining_requests, int) and remaining_requests < max(2, self.requests_per_minute * 0.05):
-            self._slow_until = max(self._slow_until, time.monotonic() + 1.0)
+        with self._guard:
+            if isinstance(remaining_tokens, int) and remaining_tokens < self.tokens_per_minute * 0.1:
+                self._slow_until = max(self._slow_until, time.monotonic() + 1.0)
+            if isinstance(remaining_requests, int) and remaining_requests < max(2, self.requests_per_minute * 0.05):
+                self._slow_until = max(self._slow_until, time.monotonic() + 1.0)
 
 
 # ---------------------------------------------------------------------------

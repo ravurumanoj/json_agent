@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import random
 import re
 import threading
@@ -49,7 +50,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 try:  # as a package: json_agent_module.json_agent_core
     from . import json_agent_prompts as prompts
@@ -162,8 +163,11 @@ class JsonAgentResult(BaseModel):
         stopped_reason: why the loop ended.
         answer: the structured ``final_answer`` (key values, evidence, ...).
         verified: Python checked that every evidence path exists and that every
-            number in the answer came from a tool result.  ``False`` means
-            the answer is still shown, but it could not be backed up.
+            figure the answer states - in ``key_values`` and in the text, as
+            written there (rounding included) - came from a tool result.  Row
+            numbers, years, dates and numbers from the question are not
+            figures.  ``False`` means the answer is still shown, but at least
+            one figure could not be backed up; ``citations`` lists it.
         citations: the figures in the answer that a tool worked out, and the
             ones no tool returned at all.  Everything else in the answer was
             read from the data, so it is deliberately not listed.
@@ -185,6 +189,9 @@ class JsonAgentResult(BaseModel):
     messages: list[dict] | None = None
     tasks: list["JsonAgentResult"] | None = None
     load_report: list[dict] | None = None
+    # Every number this run's tools returned (sub-agents included), so the
+    # agent that delegated can check a consolidated answer against them.
+    _evidence: set[float] = PrivateAttr(default_factory=set)
 
 
 
@@ -196,29 +203,73 @@ _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
 
 def _numbers_in(text: str) -> set[float]:
-    """Every number written in a piece of text."""
+    """Every number written in a piece of text, "5 lakh" also as 500000."""
     found: set[float] = set()
     for item in _NUMBER_RE.findall(text):
         try:
             found.add(float(item))
         except ValueError:  # pragma: no cover - defensive
             pass
+    for match in _WRITTEN_NUMBER_RE.finditer(text):
+        value = _written_value(match.group(0))
+        if value is not None:
+            found.add(value)
     return found
 
 
-def _is_one_of(value: float, pool: set[float]) -> bool:
+_PLAIN_DECIMAL_RE = re.compile(r"-?[\d,]+(?:\.(\d+))?")
+
+
+def _is_one_of(value: float, pool: set[float], written: str | None = None) -> bool:
     """Did a tool really produce this number? (rounding of a cent is allowed)
 
-    Used both to check the final answer and to check the facts that
-    compaction keeps, so a number can never be invented at either point.
+    When the way the answer wrote the figure is known, rounding to the
+    decimals it shows is allowed as well: "19.1%" for a tool's 19.1234, or
+    "1,036,920" for 1,036,919.6, or "33.51 lakh" for 3,351,286.  Used both to
+    check the final answer and to check the facts that compaction keeps, so a
+    number can never be invented at either point.
     """
-    return any(abs(value - seen) <= max(0.01, abs(value) * 1e-6) for seen in pool)
+    tolerance = 0.01
+    if written:
+        number, scale = _scaled(written)
+        shape = _PLAIN_DECIMAL_RE.fullmatch(number.strip())
+        if shape:
+            tolerance = max(tolerance, 0.5 * 10 ** -len(shape.group(1) or "") * scale)
+    tolerance += 1e-9  # a figure exactly half-way rounds either way
+    return any(abs(value - seen) <= max(tolerance, abs(value) * 1e-6) for seen in pool)
 
 
-# A number as a person writes it, so "1,284,500" is one number and not three.
-# The boundaries keep identifiers out: the "-00532" of a code like CP-00532 is
-# part of a name, not a figure anybody worked out.
-_WRITTEN_NUMBER_RE = re.compile(r"(?<![\w.,-])-?\d[\d,]*(?:\.\d+)?(?![\w-])")
+# Amounts are often written with a scale - "₹33.51 lakh", "1.87 crore", "₹65M" -
+# and are checked at that size.  A lone "L" or "B" is left out: too often a word.
+_SCALES = {
+    "k": 1e3, "thousand": 1e3, "lac": 1e5, "lacs": 1e5, "lakh": 1e5, "lakhs": 1e5,
+    "m": 1e6, "mn": 1e6, "million": 1e6, "cr": 1e7, "crore": 1e7, "crores": 1e7,
+    "bn": 1e9, "billion": 1e9,
+}
+_SCALE_WORDS = "|".join(sorted(_SCALES, key=len, reverse=True))
+
+# A number as a person writes it, so "1,284,500" and "12,84,500" are one number
+# and not three.  The boundaries keep identifiers out: the "-00532" of a code
+# like CP-00532 is part of a name, not a figure anybody worked out.  A comma
+# after the number ("₹1,036,920, up from ...") is punctuation, not part of it.
+_WRITTEN_NUMBER_RE = re.compile(
+    rf"(?<![\w.,-])-?\d+(?:,\d+)*(?:\.\d+)?(?:\s?(?:{_SCALE_WORDS})\b)?(?![\w-])", re.IGNORECASE
+)
+
+
+def _scaled(written: str) -> tuple[str, float]:
+    """Split a written figure into its number and its scale: "33.51 lakh" -> ("33.51", 1e5)."""
+    match = re.fullmatch(r"(.*?\d)\s?([A-Za-z]+)", written.strip())
+    if match and match.group(2).lower() in _SCALES:
+        return match.group(1), _SCALES[match.group(2).lower()]
+    return written, 1.0
+
+
+def _written_value(written: str) -> float | None:
+    """The value of a figure as written, its scale applied; ``None`` if it is not a number."""
+    number, scale = _scaled(written)
+    converted = to_number(number)
+    return float(converted.value) * scale if converted.status == "ok" else None
 
 # Below this, a bare whole number written in the text and matching no tool
 # result is a rank, a list position or a count the reader can see for
@@ -226,6 +277,41 @@ _WRITTEN_NUMBER_RE = re.compile(r"(?<![\w.,-])-?\d[\d,]*(?:\.\d+)?(?![\w-])")
 # in ``key_values`` are checked whatever their size: there the model is
 # asserting a number rather than numbering a row.
 _ENUMERATION_LIMIT = 20
+
+# A year, or the day of a written-out date ("29 Dec 2026", "Dec 29"), places
+# the answer in time; it is not a figure a tool should have returned.
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_MONTH_BEFORE_RE = re.compile(_MONTH + r"\s{1,3}$", re.IGNORECASE)
+_MONTH_AFTER_RE = re.compile(r"\s{1,3}(?:of\s+)?" + _MONTH + r"(?![a-z])", re.IGNORECASE)
+
+
+def _is_calendar(text: str, start: int, end: int, written: str) -> bool:
+    """Is the number at ``text[start:end]`` a year or the day of a date?"""
+    if not written.isdigit():
+        return False
+    value = int(written)
+    if len(written) == 4 and 1900 <= value <= 2100:
+        return True
+    return value <= 31 and bool(
+        _MONTH_BEFORE_RE.search(text[max(0, start - 12) : start]) or _MONTH_AFTER_RE.match(text, end)
+    )
+
+
+def _figures_of(value: Any) -> list[str]:
+    """The figures in one key value, as written: ``1036920``, ``"INR 10,36,920"``, ``"19.5%"``."""
+    if value is None or isinstance(value, bool):
+        return []
+    if isinstance(value, int):
+        return [str(value)]
+    if isinstance(value, float):
+        return [repr(value)] if math.isfinite(value) else []
+    if isinstance(value, str):
+        return [
+            match.group(0)
+            for match in _WRITTEN_NUMBER_RE.finditer(value)
+            if _written_value(match.group(0)) is not None
+        ]
+    return []
 
 
 def _all_numbers(value: Any, found: set[float]) -> None:
@@ -345,6 +431,9 @@ class _RunState:
     verified: bool = False
     response_override: str | None = None
     sub_results: list["JsonAgentResult"] = field(default_factory=list)
+    # Every number the sub-agents' tools returned: their toolboxes are their
+    # own, so without this a correct consolidated figure looks invented.
+    sub_evidence: set[float] = field(default_factory=set)
 
     def elapsed(self) -> float:
         return time.monotonic() - self.started
@@ -393,6 +482,9 @@ class JsonAgent:
         sub_question: set for a sub-agent.  Appends block B9, which carries
             the sub-agent's own task, to the normal system prompt.
         upstream_findings: what earlier tasks found, for a sub-agent.
+        instructions: your own instructions - conventions, definitions, tone -
+            added to the system prompt and passed to any sub-agents.  They
+            cannot relax the rules on numbers and evidence.
 
     Example:
         >>> agent = JsonAgent(llm, data=clients, verbose=True)        # doctest: +SKIP
@@ -417,6 +509,7 @@ class JsonAgent:
         dataset_name: str = "data",
         mode: str = "auto",
         extra_context: str | None = None,
+        instructions: str | None = None,
     ):
         if data is None and not datasets:
             raise ValueError("pass data=... for one dataset or datasets={...} for several")
@@ -437,6 +530,7 @@ class JsonAgent:
         # single / multi: the caller has decided, and Python enforces it.
         self.mode = mode if mode in ("auto", "single", "multi") else "auto"
         self.extra_context = extra_context
+        self.instructions = instructions
         self.tool_definitions = build_tool_definitions(prompts.TOOL_DESCRIPTIONS)
         self._tool_definition_tokens = estimate_tokens(self.tool_definitions)
         self._system_prompt: str | None = None
@@ -475,6 +569,11 @@ class JsonAgent:
                 )
             if self.extra_context:
                 text += "\n\n## Note\n" + self.extra_context
+            if self.instructions:
+                text += (
+                    "\n\n## Instructions from the caller\nFollow these as well. Where one conflicts "
+                    "with the rules above on numbers and evidence, those rules win.\n" + self.instructions
+                )
             self._system_prompt = text
             self._prompt_versions = versions
             self._schema_tokens = estimate_tokens(catalog) + estimate_tokens(schema)
@@ -518,6 +617,10 @@ class JsonAgent:
                 stopped_reason="invalid_input",
             )
 
+        # Schema and catalog are built once per agent; on big data that takes
+        # seconds, so it runs in a thread and the event loop stays free for
+        # every other request of the service.
+        await asyncio.to_thread(self.system_prompt)
         state = self._start(question)
         try:
             await asyncio.wait_for(self._loop(state), timeout=self.config.timeout_seconds)
@@ -684,6 +787,12 @@ class JsonAgent:
             except Exception as exc:  # pragma: no cover - adapter bug
                 self.limiter.settle(reservation, estimated)
                 raise classify_llm_error(exc) from exc
+            except BaseException:
+                # Cancelled - the time limit, or the caller went away.  The slot
+                # still has to go back, or the shared limiter loses it for good
+                # and, after a few such runs, no call of the service can start.
+                self.limiter.settle(reservation, estimated)
+                raise
 
             took = (time.monotonic() - started) * 1000
             self.limiter.settle(reservation, reply.total_tokens or estimated)
@@ -1069,15 +1178,26 @@ class JsonAgent:
 
     async def _accept_answer(self, state: _RunState, answer: dict) -> bool:
         """Check the answer against the data, then end the run."""
-        ok, problems = self._verify(answer)
+        ok, problems, unsourced = self._verify(answer, state.sub_evidence)
+        in_text = self._unsourced_in_text(answer, state)
+        if in_text:
+            ok = False
+            unsourced += in_text
+            problems.append("figures in the answer text that no tool returned: " + ", ".join(in_text))
         if not ok and not state.evidence_retry:
             state.evidence_retry = True
-            state.notes.append(prompts.note("N6", value="; ".join(problems)[:300]))
-            state.force_tool_choice = self.FINAL_CHOICE
+            if unsourced:
+                state.notes.append(prompts.note("N6", value=", ".join(dict.fromkeys(unsourced))[:200]))
+            paths = [problem for problem in problems if problem.startswith("evidence path")]
+            if paths:
+                state.notes.append("; ".join(paths)[:300] + ". Correct those evidence entries or leave them out.")
+            # The phase stays open, so a figure can be checked with calculate.
+            # Forcing final_answer here left the model to drop the figure or
+            # guess another one - and a guessed figure is worse than either.
+            if state.phase == "finish":
+                state.force_tool_choice = self.FINAL_CHOICE
             self.verbose.event(f"the answer could not be checked: {problems[0]}", "red")
             state.debug.warnings.append({"code": "evidence_check_failed", "problems": problems})
-            if state.phase != "finish":
-                await self._enter_phase(state, "finish", {}, chosen_by="python")
             return False
 
         state.final_answer = answer
@@ -1088,13 +1208,21 @@ class JsonAgent:
             state.debug.warnings.append({"code": "evidence_check_failed", "problems": problems})
         return True
 
-    def _verify(self, answer: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    def _verify(
+        self, answer: Mapping[str, Any], sub_evidence: set[float] | None = None
+    ) -> tuple[bool, list[str], list[str]]:
         """Do the evidence paths exist, and did a tool really return these numbers?
 
         This is a cheap guard against an answer that looks right but contains a
-        number nothing produced.
+        number nothing produced.  Every figure in a key value counts, however
+        it is written ("INR 10,36,920", "19.5%"), and the numbers the
+        sub-agents' tools returned count as returned.
+
+        Returns:
+            ``(ok, problems, the figures no tool returned)``.
         """
         problems: list[str] = []
+        unsourced: list[str] = []
         for reference in answer.get("evidence") or []:
             if not isinstance(reference, Mapping):
                 continue
@@ -1105,19 +1233,46 @@ class JsonAgent:
             except ToolFailure as failure:
                 problems.append(f"evidence path {path} does not exist ({failure.message})")
 
-        numbers = self._evidence_numbers()
+        numbers = self._evidence_numbers() | (sub_evidence or set())
         for item in answer.get("key_values") or []:
             if not isinstance(item, Mapping):
                 continue
-            converted = to_number(item.get("value"))
-            if converted.status != "ok":
+            for written in _figures_of(item.get("value")):
+                value = _written_value(written)
+                if value is not None and not _is_one_of(value, numbers, written):
+                    unsourced.append(written)
+                    problems.append(
+                        f"the value {item.get('value')} for {item.get('label')!r} was not returned by any tool"
+                    )
+        return (not problems, problems, unsourced)
+
+    def _unsourced_in_text(self, answer: Mapping[str, Any], state: _RunState) -> list[str]:
+        """Figures written in the answer text that no tool returned.
+
+        The text is what the user reads, so a figure the model worked out in
+        its head is caught there too, not only in ``key_values``.  Row
+        numbers, years, dates and the question's own numbers are not figures.
+        """
+        pool = self._evidence_numbers() | state.sub_evidence
+        asked = _numbers_in(state.question)
+        found: list[str] = []
+        for _label, written, in_text in self._stated_numbers(answer):
+            if not in_text:
+                continue  # key values were checked by _verify
+            value = _written_value(written)
+            if value is None:
                 continue
-            value = float(converted.value)
-            if not _is_one_of(value, numbers):
-                problems.append(
-                    f"the value {item.get('value')} for {item.get('label')!r} was not returned by any tool"
-                )
-        return (not problems, problems)
+            # Text often states a size with a direction word - "fell by 5.2%",
+            # "a loss of 12,000" - for a tool's -5.2 or -12000.
+            if (
+                _is_one_of(value, pool, written)
+                or _is_one_of(-value, pool, written)
+                or _is_one_of(value, asked, written)
+                or _looks_like_a_row_number(written, value)
+            ):
+                continue
+            found.append(written)
+        return list(dict.fromkeys(found))
 
     def _evidence_numbers(self) -> set[float]:
         """Every number any tool returned in this run (used by the check above)."""
@@ -1162,6 +1317,13 @@ class JsonAgent:
                 _numbers_outside(data, aliases, produced.read)
             else:
                 produced.read |= _numbers_in(compact_json(data))
+            # The counts beside the data - rows at the path, rows that matched,
+            # values used or skipped - are returned by the tool too, so "49 of
+            # 126 holdings" read from them is not a figure made up.
+            if result.stats is not None:
+                _all_numbers(result.stats.model_dump(exclude_none=True), produced.read)
+            if result.page is not None:
+                produced.read.add(float(result.page.total))
             sources.append(produced)
         return sources
 
@@ -1201,21 +1363,25 @@ class JsonAgent:
             if label and label not in group["labels"]:
                 group["labels"].append(label)
 
-        for label, written in self._stated_numbers(answer):
-            converted = to_number(written)
-            if converted.status != "ok":
+        for label, written, in_text in self._stated_numbers(answer):
+            value = _written_value(written)
+            if value is None:
                 continue
-            value = float(converted.value)
-            worked_out = next((item for item in sources if _is_one_of(value, item.computed)), None)
+            # In the text a size may stand for a negative result ("fell by 5.2%").
+            signs = (value, -value) if in_text else (value,)
+            worked_out = next(
+                (item for item in sources if any(_is_one_of(sign, item.computed, written) for sign in signs)),
+                None,
+            )
             if worked_out is not None:
                 # A figure produced both by a lookup and by a calculation is
                 # called calculated: saying that the other way round is the
                 # mistake that costs the reader their trust.
                 remember(worked_out.result_id, worked_out, label, written, value)
             elif (
-                not any(_is_one_of(value, item.read) for item in sources)
-                and not _is_one_of(value, accounted)
-                and not (not label and _looks_like_a_row_number(written, value))
+                not any(_is_one_of(sign, item.read, written) for item in sources for sign in signs)
+                and not any(_is_one_of(sign, accounted, written) for sign in signs)
+                and not (in_text and _looks_like_a_row_number(written, value))
             ):
                 remember("", None, label, written, value)
 
@@ -1232,18 +1398,23 @@ class JsonAgent:
         return citations
 
     @staticmethod
-    def _stated_numbers(answer: Mapping[str, Any]) -> list[tuple[str, str]]:
-        """Every figure the answer states, as (label, the way it is written).
+    def _stated_numbers(answer: Mapping[str, Any]) -> list[tuple[str, str, bool]]:
+        """Every figure the answer states, as (label, the way it is written, in the text?).
 
         The key values come first so their labels win over the bare numbers
-        found in the text.
+        found in the text.  A formatted key value ("INR 10,36,920") gives its
+        figure; years and the days of written-out dates in the text are left out.
         """
-        stated: list[tuple[str, str]] = []
+        stated: list[tuple[str, str, bool]] = []
         for item in answer.get("key_values") or []:
             if isinstance(item, Mapping) and item.get("value") is not None:
-                stated.append((str(item.get("label") or ""), str(item["value"])))
-        for written in _WRITTEN_NUMBER_RE.findall(str(answer.get("answer") or "")):
-            stated.append(("", written))
+                label = str(item.get("label") or "")
+                stated.extend((label, written, False) for written in _figures_of(item["value"]))
+        text = str(answer.get("answer") or "")
+        for match in _WRITTEN_NUMBER_RE.finditer(text):
+            written = match.group(0)
+            if not _is_calendar(text, match.start(), match.end(), written):
+                stated.append(("", written, True))
         return stated
 
     @staticmethod
@@ -1419,7 +1590,7 @@ class JsonAgent:
                 result = self.box.run("final_answer", call.arguments)
                 if result.ok:
                     state.final_answer = result.data
-                    ok, problems = self._verify(result.data)
+                    ok, _problems, _unsourced = self._verify(result.data, state.sub_evidence)
                     state.verified = ok
                     state.finished = True
                     return
@@ -1444,6 +1615,13 @@ class JsonAgent:
         text = f"I could not finish the answer: {reason}."
         if found:
             text += " What the tools returned so far:\n- " + "\n- ".join(found)
+        finished_tasks = [task for task in state.sub_results if (task.response or "").strip()]
+        if finished_tasks:
+            # Sub-agents that finished before the stop did real work; their
+            # answers are kept rather than thrown away with the run.
+            text += "\nWhat the finished sub-tasks found:\n- " + "\n- ".join(
+                task.response.strip()[:400] for task in finished_tasks[:6]
+            )
         state.final_answer = {
             "answer": text,
             "unavailable": [{"what": state.question, "reason": reason}],
@@ -1652,7 +1830,16 @@ class JsonAgent:
         # so numbers move between them exactly rather than through prose.
         findings: dict[str, dict] = {}
         reports: list[dict] = []
-        sub_results: list[JsonAgentResult] = []
+        earlier_rounds = list(state.debug.tasks or [])
+        order = {task["id"]: index for index, task in enumerate(tasks)}
+
+        def publish() -> None:
+            # Report the tasks in plan order, not in the order they finished,
+            # so the same question gives the same output every time.  Written
+            # to the run state after every wave, so a run stopped by the time
+            # limit still has what its finished tasks found.
+            reports.sort(key=lambda item: order.get(item["id"], 99))
+            state.debug.tasks = earlier_rounds + reports
 
         for wave in waves:
             runnable = []
@@ -1673,16 +1860,29 @@ class JsonAgent:
 
             if not runnable:
                 continue
+            # A sub-agent gets the time that is left, less what consolidating
+            # needs - not a full time limit of its own, which would outlast
+            # this run and take every finished task down with it.
+            reserve = min(60.0, self.config.timeout_seconds * 0.2)
+            budget = self.config.timeout_seconds - state.elapsed() - reserve
+            if budget <= 1.0:
+                reason = "skipped because not enough time was left in the run"
+                for task in runnable:
+                    findings[task["id"]] = {"status": "skipped", "answer": reason}
+                    reports.append({"id": task["id"], "status": "skipped", "answer": reason})
+                self.verbose.event(f"{len(runnable)} task(s) {reason}", "red")
+                publish()
+                continue
             self.verbose.event(f"running {len(runnable)} task(s) in parallel: {', '.join(t['id'] for t in runnable)}")
             outcomes = await asyncio.gather(
-                *(self._run_task(state, task, findings) for task in runnable), return_exceptions=True
+                *(self._run_task(state, task, findings, budget) for task in runnable), return_exceptions=True
             )
             for task, outcome in zip(runnable, outcomes):
                 if isinstance(outcome, BaseException):
                     findings[task["id"]] = {"status": "failed", "answer": str(outcome)}
                     reports.append({"id": task["id"], "status": "failed", "answer": str(outcome)})
                     continue
-                sub_results.append(outcome)
+                state.sub_results.append(outcome)
                 findings[task["id"]] = {
                     "status": outcome.status,
                     "answer": outcome.response,
@@ -1690,13 +1890,9 @@ class JsonAgent:
                     "evidence": (outcome.answer or {}).get("evidence"),
                 }
                 reports.append({"id": task["id"], "sub_question": task["sub_question"], **findings[task["id"]]})
+            publish()
 
-        # Report the tasks in plan order, not in the order they finished, so
-        # the same question gives the same output every time.
-        order = {task["id"]: index for index, task in enumerate(tasks)}
-        reports.sort(key=lambda item: order.get(item["id"], 99))
-        state.debug.tasks = reports
-        state.sub_results = sub_results
+        publish()
 
         state.messages.append(
             {
@@ -1745,30 +1941,36 @@ class JsonAgent:
             return "the tasks depend on each other in a circle"
         return None
 
-    async def _run_task(self, state: _RunState, task: Mapping[str, Any], findings: Mapping[str, dict]) -> JsonAgentResult:
+    async def _run_task(
+        self, state: _RunState, task: Mapping[str, Any], findings: Mapping[str, dict], timeout: float
+    ) -> JsonAgentResult:
         """Run one sub-agent over the datasets of its task.
 
         Each sub-agent builds its own toolbox and its own context, and only
-        its findings travel back; the consolidator never sees raw data.
+        its findings travel back; the consolidator never sees raw data.  It
+        reuses this run's datasets, schema and index included, and it gets
+        ``timeout`` seconds - what this run has left for it.
         """
         upstream = "\n".join(
             f"[{parent}] {findings.get(parent, {}).get('answer', '')} "
             f"key values: {compact_json(findings.get(parent, {}).get('key_values') or [])}"
             for parent in task.get("depends_on", []) or []
         )
-        subset = {name: self.box.store.datasets[name].data for name in task["datasets"]}
+        subset = {name: self.box.store.datasets[name] for name in task["datasets"]}
         sub_agent = JsonAgent(
             self.adapter,
             datasets=subset,
             verbose=self._verbose_level,
-            config=self.config,
+            config=self.config.model_copy(update={"timeout_seconds": timeout}),
             limiter=self.limiter,
             name=f"task-{task['id']}",
             sub_question=str(task["sub_question"]),
             upstream_findings=upstream or None,
+            instructions=self.instructions,
         )
         result = await sub_agent.arun(str(task["sub_question"]))
         self._merge_usage(state, result.usage)
+        state.sub_evidence |= result._evidence
         return result
 
     def _merge_usage(self, state: _RunState, other: Usage) -> None:
@@ -1801,18 +2003,18 @@ class JsonAgent:
         tool calls live in a toolbox of their own, so their citations have to
         be carried up the same way their usage is.
         """
-        sourced: set[float] = set()
+        sourced: set[float] = set(state.sub_evidence)
         for task in state.sub_results:
             sourced |= _numbers_in(str(task.response or ""))
-            for label, written in self._stated_numbers(task.answer or {}):
-                converted = to_number(written)
-                if converted.status == "ok":
-                    sourced.add(float(converted.value))
+            for _label, written, _in_text in self._stated_numbers(task.answer or {}):
+                value = _written_value(written)
+                if value is not None:
+                    sourced.add(value)
             for item in task.citations:
                 for written in item.values:
-                    converted = to_number(written)
-                    if converted.status == "ok":
-                        sourced.add(float(converted.value))
+                    value = _written_value(written)
+                    if value is not None:
+                        sourced.add(value)
 
         citations = self._citations(answer, state.question, sourced) if answer else []
         seen = {(item.label, item.note, tuple(item.values)) for item in citations}
@@ -1844,18 +2046,25 @@ class JsonAgent:
             )
         self.verbose.usage(usage)
 
-        return JsonAgentResult(
+        # verified covers the text the user reads as well as key_values.
+        unsourced = self._unsourced_in_text(answer, state) if state.verified and answer else []
+        if unsourced:
+            state.debug.warnings.append({"code": "unsourced_figures_in_text", "values": unsourced[:10]})
+
+        result = JsonAgentResult(
             response=response,
             status=state.status,
             stopped_reason=state.stopped_reason,
             answer=answer or None,
-            verified=state.verified,
+            verified=state.verified and not unsourced,
             citations=self._all_citations(state, answer),
             usage=usage,
             debug=state.debug,
             messages=state.messages if self.config.return_messages else None,
             tasks=state.sub_results or None,
         )
+        result._evidence = self._evidence_numbers() | state.sub_evidence
+        return result
 
 
 # ---------------------------------------------------------------------------

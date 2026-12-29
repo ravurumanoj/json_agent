@@ -71,7 +71,7 @@ __all__ = [
     "PROMPT_VERSION",
 ]
 
-PROMPT_VERSION = "2.2"
+PROMPT_VERSION = "2.3"
 """Version of this whole file.  Bump it when the wording changes in a way worth comparing.
 
 The versions are reported in ``result.debug.prompt_versions``, and the question
@@ -129,22 +129,26 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "usually not needed. "
         "USE when the words of the question do not match the field names, or the path is unknown. "
         "DO NOT use when you already know the path - use get_values. "
-        'SHAPE: {"terms": ["<word>", "<synonym>"], "fields": ["<field>"]}'
+        'SHAPE: {"terms": ["<word>", "<synonym>", "<field-name form>"], "fields": ["<field>"]}'
     ),
     "get_values": (
         "Fetch the values at one or many known paths in a single call. Parts deeper than "
-        "'depth' come back as a short stub and long lists are paged. A path that is not there "
+        "'depth' come back as a short stub, long lists are paged, and long text ends in "
+        "'(+N chars)' - raise 'max_chars' to read it all. A path that is not there "
         "is listed under 'missing' and never fails the whole call. "
         "USE when you know the paths. "
-        "DO NOT use to scan or filter many records - use query_records. "
+        "DO NOT use to scan, filter or rank many records, or to build a table of them - use "
+        "query_records, whose rows keep each record's fields together. "
         'SHAPE: {"requests": [{"path": ["<key>", "<field>"]}, {"path": ["*", "<field>"]}]}'
     ),
     "query_records": (
         "Filter, calculate, sort and pick fields over a set of records. 'path' points at a list, "
         "a keyed collection, or a wildcard path that flattens nested lists. sort + limit gives "
-        "top-N or bottom-N. 'save_as' keeps the rows in memory for later calls. "
+        "top-N or bottom-N. 'save_as' keeps the rows in memory for later calls - with limit "
+        "or offset set, only those rows, so a saved top-N stays N. 'depth' expands nested values. "
         "Besides a record's own fields you can use _key (its key in a keyed collection), _index "
-        "(its position in a list) and _parent_key (the record it sits under). "
+        "(its position in a list), _parent_key (the record it sits under) and the id fields of "
+        "the records above it (e.g. <parent>_id), so nested records can be told apart by parent. "
         "USE for 'which records...', 'top N...', 'rows where...'. "
         "DO NOT use when you only need one total - use aggregate. "
         'SHAPE: {"path": ["<key>"], "where": {"all": [{"field": "<field>", "op": "==", '
@@ -156,7 +160,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "value_counts, with optional group_by. Every number is worked out in Python, and the "
         "result says how many values were used, missing or not numbers. "
         "group_by takes field names, including _key and _parent_key to group items by the "
-        "record they sit under. "
+        "record they sit under, and the id fields of the records above them (e.g. <parent>_id) "
+        "for a breakup per parent record in a single call. "
         "USE for every total, average, count or ranking by group. "
         "DO NOT add values up yourself. "
         'SHAPE: {"path": ["*", "<field>", "*"], "metrics": [{"op": "sum", '
@@ -240,17 +245,20 @@ see what tools return.
 
 B2_WORKFLOW = Prompt(
     "B2",
-    "2.1",
+    "2.2",
     """## How to work
 1. Decide what the question asks for: which records, which fields, which filter,
    which calculation, and the form of the answer (a number, a list, a ranking, a
    comparison). Write it in one short line in `next_step.thought` before your first
    tool call.
-2. Match the words of the question to the data by MEANING, not spelling: the wording
-   of a question is rarely the field name, and one field often has to be derived from
-   others. Read the field names and example values in the schema first. When you
-   still cannot place something, call `search` with several likely words and synonyms
-   in one call; it returns the matching records too, so you often need no second
+2. Match the words of the question to the data by MEANING, not spelling: users write
+   business words, while API fields are named the way a developer would - short
+   forms (pnl for profit and loss, qty, amt, txn, nav), snake_case or camelCase,
+   codes instead of labels. Read the field names and example values in the schema
+   first and translate the question into them; one field often has to be derived
+   from others. When you still cannot place something, call `search` with several
+   terms in one call - the question's word, its synonyms and the field-name forms
+   it may have; it returns the matching records too, so you often need no second
    fetch - use `fields` to keep the result small.
    A business idea usually has no column of its own, and searching for its WORDS
    will find nothing even though the data holds it plainly. Look at how the values
@@ -265,6 +273,10 @@ B2_WORKFLOW = Prompt(
    concluding anything is missing. Define the idea from the signal you find, and say
    in the answer which signal you used, so the user can disagree with the definition
    rather than with the number.
+   A word that names a kind of record - "shares" or "stocks", "bonds", "funds",
+   "active" accounts - is a filter, not decoration: find the field whose values
+   express it (a class, type or status field), keep only those records, and say
+   which value you kept.
 3. Choose the right field before you compute, not the first one whose name fits.
    When the question does not name a field, list the candidates from the schema,
    look at what they hold, and pick the one that answers what was asked; put the
@@ -304,7 +316,8 @@ B2_WORKFLOW = Prompt(
    matches and related fields.
 7. Fetch only what you need, working from the schema down to the values. Never ask
    for a whole dataset.
-8. Do every calculation with a tool, the last step of the answer included.
+8. Do every calculation with a tool, the last step of the answer included - counts
+   ("3 of 12") and comparisons ("twice", "a gap of") too, not only the headline.
 9. Call independent tools in the SAME reply - they run at the same time - for example
    the same lookup for several records. Chain calls only when one needs the result of
    another.
@@ -314,18 +327,24 @@ B2_WORKFLOW = Prompt(
 11. Before you finish, ask what a reader would need beside the number: the size of
     what it covers, the basis it is on, the ranking around it, the period, and what
     it leaves out. Fetch that context in the same reply as your last calculation,
-    rather than finishing with a bare figure.
+    rather than finishing with a bare figure. State it only from tool results: the
+    schema's ranges and examples describe a field, not the records you write about.
 12. When you have everything, call `final_answer` ALONE.""",
 )
 
 B3_TOOL_GUIDE = Prompt(
     "B3",
-    "2.0",
+    "2.1",
     """## Which tool to use
 - Do not know where something is -> `search` (it returns the record as well).
 - Do not know the shape -> `get_schema`.
 - Know the path -> `get_values` (several paths in one call).
 - Need the records that match a condition, or a top-N list -> `query_records`.
+- Need several fields of many records side by side - a table, a ranking, a
+  comparison -> `query_records` with `select` and `sort`: each row keeps its own
+  names and ids, and the tool sorts. Attach a name to a figure only from the same
+  row, or by matching an id - never by position in separate lists, and never from
+  the schema's example values.
 - Need a total, an average, a count or a ranking by group -> `aggregate`.
 - Need two sets of records matched on a shared key -> `join_records`.
 - Need arithmetic on numbers you already have -> `calculate`.

@@ -28,14 +28,16 @@ Only ``pydantic`` is required.
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal, Mapping, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 try:  # as a package: json_agent_module.json_agent_tools
     from .json_agent_data import (
@@ -163,7 +165,40 @@ def collect_rows(dataset: Dataset, path: Sequence[Any]) -> list[Row]:
 
     ``path`` may point at a list of objects, at a keyed collection, or use
     wildcards such as ``["*", "<field>", "*"]`` to flatten nested lists.
+    Each row also carries the id fields (``client_id``, ``portfolioId``) of the
+    records it sits in, so a holding reached through clients and portfolios
+    can be filtered and grouped per client or per portfolio.
     """
+    rows = _collect_rows(dataset, path)
+    cache: dict[tuple, dict] = {}
+    for row in rows:
+        for name, value in _parent_ids(dataset.data, row.meta["_path"][:-1], cache).items():
+            if not (isinstance(row.record, dict) and name in row.record):
+                row.meta.setdefault(name, value)
+    return rows
+
+
+def _parent_ids(data: Any, path: Sequence[Any], cache: dict) -> dict:
+    """The id fields of every object along ``path``; the nearest one wins a clash."""
+    key = tuple(path)
+    if key not in cache:
+        ids: dict[str, Any] = {}
+        node = data
+        for element in path:
+            node = node[element]
+            if isinstance(node, dict):
+                ids.update((name, value) for name, value in node.items() if _is_id_field(name) and not isinstance(value, (dict, list)))
+        cache[key] = ids
+    return cache[key]
+
+
+def _is_id_field(name: Any) -> bool:
+    """``client_id`` or ``clientId``; not ``paid`` or ``valid``."""
+    return isinstance(name, str) and len(name) > 2 and (name.casefold().endswith("_id") or name.endswith("Id"))
+
+
+def _collect_rows(dataset: Dataset, path: Sequence[Any]) -> list[Row]:
+    """The records at ``path``, with their ``_key`` / ``_index`` / ``_path``."""
     found = resolve_path(dataset.data, list(path))
     rows: list[Row] = []
 
@@ -278,6 +313,9 @@ class FilterReport:
 
     def __init__(self) -> None:
         self.issues: dict[tuple[str, str], ToolIssue] = {}
+        # field -> the currencies its values named ("₹5", "INR 5", "$5"), so a
+        # total over several currencies is caught even with no currency field.
+        self.currencies: dict[str, set[str]] = {}
 
     def add(self, code: str, field: str, example: dict) -> None:
         key = (code, field)
@@ -376,9 +414,12 @@ def sort_rows(rows: list[Row], sort: Sequence[SortSpec] | None) -> list[Row]:
     return ordered
 
 
+_EPOCH = datetime(1970, 1, 1)
+
+
 def _sort_key(value: Any, reverse: bool) -> tuple:
     """Sort numbers as numbers, dates as dates, text as text; nulls last."""
-    if value is MISSING or value is None:
+    if value is MISSING or value is None or (isinstance(value, float) and math.isnan(value)):
         # The first element pushes missing values to the end in both directions.
         return (1 if not reverse else -1, 0, "")
     number = to_number(value)
@@ -386,7 +427,9 @@ def _sort_key(value: Any, reverse: bool) -> tuple:
         return (0, float(number.value), "")
     parsed = parse_date(value)
     if parsed is not None:
-        return (0, parsed.timestamp(), "")
+        # Seconds from 1970 worked out by hand: datetime.timestamp() raises
+        # on Windows for any date before 1970, such as a date of birth.
+        return (0, (parsed - _EPOCH).total_seconds(), "")
     return (0, 0.0, normalise_text(value))
 
 
@@ -422,7 +465,7 @@ class SearchArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    terms: list[str] = Field(..., min_length=1, description='Words to look for, including likely synonyms and spellings. Any one of them can match.')
+    terms: list[str] = Field(..., min_length=1, description="Words to look for: the question's word, its synonyms, and the forms a field may be named with (abbreviations, snake_case, camelCase). Any one of them can match.")
     dataset: str | None = Field(None, description="Dataset name. Leave out to search all of them.")
     under_path: list[PathElement] = Field(default_factory=list, description="Only search below this path.")
     match_in: Literal["keys", "values", "both"] = Field("both", description="Match field names, values, or both.")
@@ -438,6 +481,12 @@ class SearchArgs(BaseModel):
     limit: int = Field(10, ge=1, le=200, description="How many records to return.")
     offset: int = Field(0, ge=0, description="Skip this many records (paging).")
 
+    @field_validator("terms", mode="before")
+    @classmethod
+    def _one_term(cls, value: Any) -> Any:
+        """A single word sent as text means a list of one word."""
+        return [value] if isinstance(value, str) else value
+
 
 class ValueRequest(BaseModel):
     """One path to fetch inside ``get_values``."""
@@ -450,6 +499,12 @@ class ValueRequest(BaseModel):
     depth: int = Field(2, ge=0, le=6, description="Nested parts deeper than this come back as a short stub.")
     offset: int = Field(0, ge=0, description="For lists: skip this many items.")
     limit: int = Field(50, ge=1, le=500, description="For lists: how many items to return.")
+    max_chars: int | None = Field(
+        None,
+        ge=50,
+        le=50_000,
+        description="Longest text shown whole; longer text ends in '... (+N chars)'. Raise it to read a long text completely.",
+    )
 
 
 class GetValuesArgs(BaseModel):
@@ -486,7 +541,7 @@ class GetValuesArgs(BaseModel):
 
         shared = {
             key: data[key]
-            for key in ("dataset", "depth", "limit", "offset", "fields")
+            for key in ("dataset", "depth", "limit", "offset", "fields", "max_chars")
             if key in data and data[key] is not None
         }
         if not shared:
@@ -523,7 +578,12 @@ class QueryRecordsArgs(BaseModel):
     sort: list[SortSpec] | None = Field(None, description='Sorting: [{"field": "<field or alias>", "order": "desc"}]. With limit this gives top-N.')
     limit: int = Field(50, ge=1, le=500, description="How many rows to return.")
     offset: int = Field(0, ge=0, description="Skip this many rows (paging).")
-    save_as: str | None = Field(None, description="Keep the rows in memory under this name so later calls can use them as a dataset.")
+    depth: int = Field(1, ge=0, le=6, description="How deep nested values of each row are expanded; deeper parts come back as a short stub.")
+    save_as: str | None = Field(
+        None,
+        description="Keep the rows in memory under this name so later calls can use them as a dataset. "
+        "When you set limit or offset only those rows are kept (a top-N stays N); otherwise every matching row.",
+    )
 
 
 class Metric(BaseModel):
@@ -549,6 +609,7 @@ class AggregateArgs(BaseModel):
     group_by: list[str] | None = Field(None, description='Group the records by these fields first, then work out the metrics per group.')
     sort: list[SortSpec] | None = Field(None, description="Sort the groups, e.g. by a metric alias.")
     limit: int | None = Field(None, ge=1, le=500, description="Keep only this many groups (top-N after sorting).")
+    offset: int = Field(0, ge=0, description="Skip this many groups, after sorting (paging).")
 
 
 class JoinSide(BaseModel):
@@ -575,7 +636,11 @@ class JoinRecordsArgs(BaseModel):
     sort: list[SortSpec] | None = None
     limit: int = Field(50, ge=1, le=500)
     offset: int = Field(0, ge=0)
-    save_as: str | None = Field(None, description="Keep the joined rows in memory under this name.")
+    depth: int = Field(1, ge=0, le=6, description="How deep nested values of each row are expanded.")
+    save_as: str | None = Field(
+        None,
+        description="Keep the joined rows in memory under this name. With limit or offset set, only those rows are kept.",
+    )
 
 
 class CalculateArgs(BaseModel):
@@ -635,6 +700,14 @@ class FinalAnswerArgs(BaseModel):
     evidence: list[EvidenceRef] | None = Field(None, description="Dataset and path of each value you used.")
     assumptions: list[str] | None = Field(None, description="Anything you had to assume.")
     unavailable: list[Unavailable] | None = Field(None, description="What could not be answered, and why.")
+
+    @field_validator("assumptions", mode="before")
+    @classmethod
+    def _assumptions_as_text(cls, value: Any) -> Any:
+        """An assumption sent as an object is kept as its text, not refused."""
+        if isinstance(value, list):
+            return [item if isinstance(item, str) else compact_json(item) for item in value]
+        return value
 
 
 class PlanTask(BaseModel):
@@ -763,11 +836,17 @@ def _pattern_of(index: SearchIndex, path: tuple) -> list[str]:
 
 
 def _identity_of(record: Any, key: Any = None) -> dict:
-    """The identifying fields of a record: its key plus id / name / symbol / ...."""
+    """The identifying fields of a record: its key, its id fields, then name / symbol / ...."""
     out: dict[str, Any] = {}
     if key is not None:
         out["key"] = key
     if isinstance(record, dict):
+        # client_id / portfolioId say whose a match is; the key alone is only a position.
+        out.update(
+            (str(name), value)
+            for name, value in record.items()
+            if _is_id_field(name) and not isinstance(value, (dict, list))
+        )
         for name in IDENTITY_FIELDS:
             for actual in record:
                 if str(actual).casefold() == name and not isinstance(record[actual], (dict, list)):
@@ -961,15 +1040,18 @@ class ToolBox:
 
     def dataset_facts(self) -> list[dict]:
         """Dataset sizes reported in ``result.debug.datasets``."""
-        return [
-            {
+        facts = []
+        for dataset in self.store.datasets.values():
+            fact = {
                 "name": dataset.name,
                 "records": dataset.record_count(),
                 "est_tokens_if_sent_whole": dataset.whole_tokens,
                 "source": dataset.source,
             }
-            for dataset in self.store.datasets.values()
-        ]
+            if dataset.removed:
+                fact["removed_before_run"] = dataset.removed
+            facts.append(fact)
+        return facts
 
     # -- running a tool ----------------------------------------------------
 
@@ -1100,42 +1182,95 @@ class ToolBox:
         """Keep what goes to the LLM under ``max_tool_result_tokens``.
 
         Rows are dropped from the end and the paging information is corrected,
-        with a note, so the LLM knows there is more and can ask for it.  The
-        full copy stays in the evidence store.
+        with a note, so the LLM knows there is more and can ask for it.  At
+        least one item always stays.  The full copy stays in the evidence store.
         """
         limit = self.config.max_tool_result_tokens
         if estimate_tokens(result.for_llm()) <= limit:
             return result
 
         shrunk = result.model_copy(deep=True)
+        data = shrunk.data
         rows = None
-        if isinstance(shrunk.data, dict):
+        if isinstance(data, dict):
             for key in ("rows", "values", "matches", "groups"):
-                if isinstance(shrunk.data.get(key), list):
+                if isinstance(data.get(key), list):
                     rows = key
                     break
-        if rows:
-            items = shrunk.data[rows]
-            while items and estimate_tokens(shrunk.for_llm()) > limit:
-                items.pop()
-                shrunk.data[rows] = items
+        if rows and data[rows]:
+            full = list(data[rows])
+            before = len(full)
+
+            def fits(count: int) -> bool:
+                data[rows] = full[:count]
+                return estimate_tokens(shrunk.for_llm()) <= limit
+
+            # The longest prefix that fits, found by halving rather than by
+            # re-measuring the whole result once per dropped row.
+            low, high = 1, before
+            while low < high:
+                middle = (low + high + 1) // 2
+                if fits(middle):
+                    low = middle
+                else:
+                    high = middle - 1
+            fits(low)
+            items = data[rows]
+            dropped = full[low:]
+            notes: list[str] = []
+            if estimate_tokens(shrunk.for_llm()) > limit:
+                # Even one item is too big: show it with its nested parts as
+                # stubs rather than an empty list, which reads like "no data".
+                items[0], _ = shape_value(items[0], 1, max_text=self.config.max_text_chars)
+                notes.append("the item shown has its nested parts as stubs; fetch them with get_values")
             kept = len(items)
-            page = shrunk.page
-            offset = page.offset if page else 0
-            total = page.total if page else kept
-            shrunk.page = PageInfo(
-                total=total,
-                offset=offset,
-                limit=kept,
-                next_offset=offset + kept if offset + kept < total else None,
-            )
+            if shrunk.tool == "get_values":
+                # Each item is one request, not a page of one list: say which
+                # paths were left out, because 'offset' cannot bring them back.
+                if dropped:
+                    paths = [item.get("path") for item in dropped if isinstance(item, dict)]
+                    notes.insert(
+                        0,
+                        f"result was too large, so {len(dropped)} of {before} requested path(s) were left out: "
+                        f"{compact_json(paths[:10])}; ask for them in a separate call",
+                    )
+            else:
+                page = shrunk.page
+                offset = page.offset if page else 0
+                total = page.total if page else before
+                next_offset = offset + kept if offset + kept < total else None
+                shrunk.page = PageInfo(total=total, offset=offset, limit=kept, next_offset=next_offset)
+                for key, value in (("returned", kept), ("next_offset", next_offset)):
+                    if key in data:
+                        data[key] = value
+                if dropped:
+                    notes.insert(
+                        0,
+                        f"result was too large, so only {kept} of {total} items are shown; "
+                        f"ask for the next page with 'offset' ({next_offset}), or narrow the request",
+                    )
+            shrunk.notes = (shrunk.notes or []) + notes
+            return shrunk
+
+        if isinstance(data, dict) and isinstance(data.get("schema"), str):
+            # A schema is text: keep whole lines from the top, never cut mid-line.
+            lines = data["schema"].splitlines()
+            low, high = 1, len(lines)
+            while low < high:
+                middle = (low + high + 1) // 2
+                data["schema"] = "\n".join(lines[:middle])
+                if estimate_tokens(shrunk.for_llm()) <= limit:
+                    low = middle
+                else:
+                    high = middle - 1
+            data["schema"] = "\n".join(lines[:low])
             shrunk.notes = (shrunk.notes or []) + [
-                f"result was too large, so only {kept} of {total} items are shown; "
-                "ask for the next page with 'offset', or narrow the request"
+                "the schema was too large and is cut at the end; call get_schema on a deeper path, "
+                "or with a smaller depth, for the rest"
             ]
             return shrunk
 
-        shrunk.data, _ = shape_value(shrunk.data, 1)
+        shrunk.data, _ = shape_value(shrunk.data, 1, max_text=self.config.max_text_chars)
         shrunk.notes = (shrunk.notes or []) + [
             "result was too large, so nested parts are shown as stubs; fetch them with get_values"
         ]
@@ -1156,17 +1291,21 @@ class ToolBox:
     def tool_get_schema(self, args: GetSchemaArgs) -> ToolResult:
         """Show the structure of a dataset or of one part of it."""
         dataset = self.store.get(args.dataset)
-        node = dataset.schema if not args.path else schema_node_at(dataset.schema, args.path)
+        root = dataset.full_schema
+        # The schema text writes list items as [*] and collection entries as
+        # {*}; a model that copies those into a path means "any item".
+        path = ["*" if element in ("[*]", "{*}") else element for element in args.path]
+        node = root if not path else schema_node_at(root, path)
         if node is None:
             raise ToolFailure(
                 "path_not_found",
                 f"{path_text(args.path)} is not part of dataset {dataset.name!r}",
-                hint="call get_schema without a path to see the whole shape",
+                hint="call get_schema without a path to see the whole shape, or search for the field name",
             )
         title = f'dataset "{dataset.name}"' + (f" at {path_text(args.path)}" if args.path else "")
         text = render_schema(node, title, max_depth=args.depth, token_budget=self.config.max_tool_result_tokens)
         notes = None
-        if _crosses_collection(dataset.schema, args.path):
+        if _crosses_collection(root, path):
             notes = [
                 "this shape is merged over every entry of the collection(s) in the path, "
                 "so counts and ranges cover all of them, not only this one"
@@ -1235,8 +1374,8 @@ class ToolBox:
                 tool="search",
                 data={"total_matches": 0, "total_records": 0, "returned": 0, "matches": [], "patterns": []},
                 notes=[
-                    "nothing matched. Try other words or synonyms, mode='fuzzy', "
-                    "or look at the schema with get_schema"
+                    "nothing matched. Try the forms a field name would use (abbreviations, short codes), "
+                    "synonyms, mode='fuzzy', or look at the schema with get_schema"
                 ],
             )
 
@@ -1305,6 +1444,7 @@ class ToolBox:
     def _search_payload(self, dataset: Dataset, args: SearchArgs, record_path: tuple, matched: list[dict]) -> dict:
         """The data that travels back with one match, inside its size cap."""
         depth = max(1, args.depth)
+        max_text = self.config.max_text_chars
         if args.return_ == "value":
             values = []
             for item in matched[:5]:
@@ -1312,7 +1452,7 @@ class ToolBox:
                     value = resolve_path(dataset.data, item["path"])[0][1]
                 except ToolFailure:  # pragma: no cover - the path came from the index
                     continue
-                shaped, _ = shape_value(value, depth)
+                shaped, _ = shape_value(value, depth, max_text=max_text)
                 values.append({"path": item["path"], "value": shaped})
             return {"values": values}
 
@@ -1323,9 +1463,9 @@ class ToolBox:
             return {}
 
         fields = args.fields or (plain_fields(record) if isinstance(record, dict) else None)
-        shaped, trimmed = shape_value(record, depth, fields)
+        shaped, trimmed = shape_value(record, depth, fields, max_text)
         if estimate_tokens(shaped) > self.config.search_record_tokens:
-            shaped, _ = shape_value(record, 1, fields)
+            shaped, _ = shape_value(record, 1, fields, max_text)
             trimmed = True
         payload: dict[str, Any] = {"record" if args.return_ == "record" else "parent": shaped}
         if trimmed:
@@ -1366,18 +1506,19 @@ class ToolBox:
             for problem in branch_problems:
                 missing.append({"dataset": dataset.name, "path": problem["path"], "reason": problem["reason"]})
 
+            max_text = request.max_chars or self.config.max_text_chars
             wildcard = any(element == "*" for element in request.path)
             if wildcard or len(found) > 1:
                 total = len(found)
                 window = found[request.offset : request.offset + request.limit]
                 items, fit_note = _fit_window(
                     window,
-                    lambda pair, d: {"path": pair[0], "value": shape_value(pair[1], d, request.fields)[0]},
+                    lambda pair, d: {"path": pair[0], "value": shape_value(pair[1], d, request.fields, max_text)[0]},
                     request.depth,
                     share,
                 )
                 if fit_note:
-                    notes.append(f"{request.dataset}: {fit_note}")
+                    notes.append(f"{dataset.name} {path_text(request.path)}: {fit_note}")
                 entry: dict[str, Any] = {
                     "dataset": dataset.name,
                     "path": request.path,
@@ -1398,12 +1539,12 @@ class ToolBox:
                 # itself already used one level of the requested depth.
                 shaped_items, fit_note = _fit_window(
                     window,
-                    lambda item, d: shape_value(item, d, request.fields)[0],
+                    lambda item, d: shape_value(item, d, request.fields, max_text)[0],
                     max(0, request.depth - 1),
                     share,
                 )
                 if fit_note:
-                    notes.append(f"{request.dataset}: {fit_note}")
+                    notes.append(f"{dataset.name} {path_text(request.path)}: {fit_note}")
                 values.append(
                     {
                         "dataset": dataset.name,
@@ -1417,7 +1558,7 @@ class ToolBox:
                 )
                 continue
 
-            shaped, trimmed = shape_value(value, request.depth, request.fields)
+            shaped, trimmed = shape_value(value, request.depth, request.fields, max_text)
             entry = {"dataset": dataset.name, "path": list(concrete), "value": shaped}
             if trimmed:
                 entry["trimmed"] = True
@@ -1436,6 +1577,16 @@ class ToolBox:
         if missing:
             data["missing"] = missing[:20]
             notes.append(f"{len(missing)} path(s) could not be read; see 'missing'")
+        # Two lists read from the same records get lined up by position, which
+        # is where a name ends up next to another record's figure.
+        patterns = [_record_pattern(request.path) for request in args.requests]
+        shared = list(dict.fromkeys(pattern for pattern in patterns if pattern and patterns.count(pattern) > 1))
+        if shared:
+            notes.append(
+                f"several requests read fields of the same records ({', '.join(path_text(list(p)) for p in shared)}): "
+                "to keep each record's names and figures together, use query_records on that path with "
+                "select (dotted names for nested fields) - never line separate lists up by position"
+            )
         return ToolResult(ok=True, tool="get_values", data=data, notes=notes or None)
 
     # -- T4: query_records -------------------------------------------------
@@ -1453,16 +1604,9 @@ class ToolBox:
 
         total = len(ordered)
         window = ordered[args.offset : args.offset + args.limit]
-        out_rows = [self._project(row, args.select) for row in window]
+        out_rows = [self._project(row, args.select, args.depth) for row in window]
 
         notes: list[str] = []
-        if args.save_as:
-            saved = [self._project(row, args.select) for row in ordered]
-            self.store.save(args.save_as, saved)
-            notes.append(
-                f"{len(saved)} row(s) kept in memory as dataset '{args.save_as}'; "
-                "later calls can use it with dataset='" + args.save_as + "'"
-            )
         if not matched and rows:
             notes.append("no record matched the filter; check the field names and values in the schema")
             # Say what the field really contains, so a near-miss on a name is
@@ -1484,6 +1628,8 @@ class ToolBox:
                 details={"field": field, "unit_field": unit_field, "use_instead": better},
             )
         notes.extend(mix_notes)
+        if args.save_as:
+            notes.append(self._save_rows(args, ordered, window, total))
 
         return ToolResult(
             ok=True,
@@ -1500,28 +1646,51 @@ class ToolBox:
             notes=notes or None,
         )
 
-    def _project(self, row: Row, select: Sequence[str] | None) -> dict:
-        """Build the output row: the chosen fields, or everything useful by default."""
+    def _save_rows(self, args: Any, ordered: list[Row], window: list[Row], total: int) -> str:
+        """Keep the rows of a query or join as a dataset, and say exactly which.
+
+        An explicit limit or offset means the caller chose those rows ("the top
+        5"), so only they are kept; otherwise every matching row is.  Values are
+        kept whole - no stubs, no shortened text - so a later call on the saved
+        rows sees what the data holds, not what one page showed.
+        """
+        windowed = bool({"limit", "offset"} & args.model_fields_set)
+        chosen = window if windowed else ordered
+        self.store.save(args.save_as, [self._record(row, args.select) for row in chosen])
+        if windowed and chosen:
+            which = f"rows {args.offset + 1}-{args.offset + len(chosen)} of the {total} that matched"
+        elif windowed:
+            which = f"none: offset {args.offset} is past the {total} that matched"
+        else:
+            which = f"all {total} matching row(s)"
+        return f"{len(chosen)} row(s) kept in memory as dataset '{args.save_as}' ({which}); later calls can use it with dataset='{args.save_as}'"
+
+    def _record(self, row: Row, select: Sequence[str] | None) -> dict:
+        """The row as a plain dict: the chosen fields, or everything useful by default."""
         out: dict[str, Any] = {}
         if select:
             for name in select:
                 value = row.value(name)
-                if value is MISSING:
-                    continue
-                shaped, _ = shape_value(value, 1)
-                out[field_label(name)] = shaped
+                if value is not MISSING:
+                    out[field_label(name)] = value
+            # The ids of the records above stay with every row, so rows from
+            # many clients or portfolios are never told apart by position.
+            out.update((key, value) for key, value in row.meta.items() if not key.startswith("_") and key not in out)
             return out
-        for key in ("_key", "_index", "_parent_key"):
-            if key in row.meta:
-                out[key] = row.meta[key]
+        out.update((key, value) for key, value in row.meta.items() if key != "_path")
         if isinstance(row.record, dict):
-            for key, value in row.record.items():
-                shaped, _ = shape_value(value, 1)
-                out[str(key)] = shaped
+            out.update((str(key), value) for key, value in row.record.items())
         else:
             out["value"] = row.record
         out.update(row.computed)
         return out
+
+    def _project(self, row: Row, select: Sequence[str] | None, depth: int = 1) -> dict:
+        """The output row: :meth:`_record`, with nested parts past ``depth`` as stubs."""
+        return {
+            key: shape_value(value, depth, max_text=self.config.max_text_chars)[0]
+            for key, value in self._record(row, select).items()
+        }
 
     # -- T5: aggregate -----------------------------------------------------
 
@@ -1534,6 +1703,8 @@ class ToolBox:
         matched = [row for row in rows if row_matches(row, where, report)]
 
         groups: dict[tuple, list[Row]] = {}
+        shown: dict[tuple, tuple] = {}
+        spellings: dict[str, dict[Any, set[str]]] = {}
         if args.group_by:
             for name in args.group_by:
                 if matched and all(row.value(name) is MISSING for row in matched):
@@ -1543,8 +1714,16 @@ class ToolBox:
                         hint="fields here: " + ", ".join(_row_fields(matched[0])),
                     )
             for row in matched:
-                key = tuple(_group_value(row.value(name)) for name in args.group_by)
+                values = [row.value(name) for name in args.group_by]
+                # "Equity", "equity" and "Equity " are one group, as they are
+                # one value to a filter and to a join; the first spelling seen
+                # is the one shown.
+                key = tuple(_group_identity(value) for value in values)
                 groups.setdefault(key, []).append(row)
+                shown.setdefault(key, tuple(_group_display(value) for value in values))
+                for name, identity, value in zip(args.group_by, key, values):
+                    if isinstance(value, str):
+                        spellings.setdefault(field_label(name), {}).setdefault(identity, set()).add(value)
         else:
             groups[()] = matched
 
@@ -1553,7 +1732,7 @@ class ToolBox:
         for key, group_rows in groups.items():
             entry: dict[str, Any] = {}
             if args.group_by:
-                for name, value in zip(args.group_by, key):
+                for name, value in zip(args.group_by, shown[key]):
                     entry[field_label(name)] = value
                 entry["count"] = len(group_rows)
             for metric in args.metrics:
@@ -1584,6 +1763,19 @@ class ToolBox:
         if not matched and rows:
             notes.append("no record matched the filter, so there is nothing to aggregate")
             notes.extend(near_value_notes(rows, where))
+        for label, found in report.currencies.items():
+            if len(found) > 1:
+                notes.append(
+                    f"the values of {label!r} name different currencies ({', '.join(sorted(found))}), so a total, "
+                    "average or ranking over them mixes currencies; filter to one currency, or report each separately"
+                )
+        for label, variants in spellings.items():
+            merged = [sorted(forms) for forms in variants.values() if len(forms) > 1]
+            if merged:
+                examples = "; ".join(" / ".join(repr(form) for form in forms[:3]) for forms in merged[:3])
+                notes.append(
+                    f"{label!r} values that differ only in case, spacing or number format were grouped together: {examples}"
+                )
         mix_notes, blockers = unit_mix_notes(matched, args.metrics, group_by=args.group_by)
         if blockers and self._first_unit_block(args.dataset, blockers[0][0]):
             field, unit_field, better = blockers[0]
@@ -1611,21 +1803,34 @@ class ToolBox:
             )
         notes.extend(split_notes)
 
+        page = None
         if args.group_by:
             ordered = _sort_dicts(results, args.sort)
-            if args.limit and len(ordered) > args.limit:
-                notes.append(f"{len(results)} group(s) in total; the top {args.limit} are shown")
-            if args.limit:
-                ordered = ordered[: args.limit]
-            if matched and len(results) > max(50, len(matched) // 2):
+            end = args.offset + args.limit if args.limit else None
+            window = ordered[args.offset : end]
+            if len(window) < len(ordered):
+                if args.offset:
+                    notes.append(
+                        f"{len(results)} group(s) in total; groups {args.offset + 1}-{args.offset + len(window)} are shown"
+                    )
+                else:
+                    notes.append(f"{len(results)} group(s) in total; the top {len(window)} are shown")
+            page = PageInfo(
+                total=len(ordered),
+                offset=args.offset,
+                limit=args.limit or max(1, len(window)),
+                next_offset=_next_offset(args.offset, len(window), len(ordered)),
+            )
+            if matched and len(args.group_by) == 1 and len(results) > max(50, len(matched) // 2):
                 # One group per row means the grouping field is an id or a raw
                 # timestamp; the answer the user wants is almost always coarser.
+                # (With several fields - a security per client - many groups is the point.)
                 notes.append(
                     f"grouping by {', '.join(field_label(name) for name in args.group_by)} gave "
                     f"{len(results)} group(s) for {len(matched)} row(s), which is close to one group "
                     "per record; group by a coarser field, or derive one with `compute`, for a summary"
                 )
-            data: Any = {"groups": ordered, "group_count": len(results)}
+            data: Any = {"groups": window, "group_count": len(results)}
         else:
             data = results[0] if results else {}
 
@@ -1641,6 +1846,7 @@ class ToolBox:
                 values_invalid=invalid_values,
             ),
             issues=report.as_list() or None,
+            page=page,
             notes=notes or None,
         )
 
@@ -1705,12 +1911,11 @@ class ToolBox:
 
         total = len(ordered)
         window = ordered[args.offset : args.offset + args.limit]
-        out_rows = [self._project(row, args.select) for row in window]
+        out_rows = [self._project(row, args.select, args.depth) for row in window]
 
         notes: list[str] = []
         if args.save_as:
-            self.store.save(args.save_as, [self._project(row, args.select) for row in ordered])
-            notes.append(f"{total} joined row(s) kept in memory as dataset '{args.save_as}'")
+            notes.append(self._save_rows(args, ordered, window, total))
         unmatched_right = [
             rows_for[0].value(args.right.key)
             for key, rows_for in right_index.items()
@@ -1952,7 +2157,7 @@ def near_value_notes(rows: Sequence[Row], where: Any, max_fields: int = 2) -> li
     return notes
 
 
-UNIT_FIELD_WORDS = ("currency", "ccy", "curr", "unit_of", "uom", "measure", "denomination")
+UNIT_FIELD_WORDS = ("currency", "ccy", "curr", "uom", "measure", "denomination")
 NORMALISED_SUFFIXES = ("_base", "_std", "_standard", "_normalised", "_normalized", "_common")
 # Words that mean the field carries no unit, so mixing currencies cannot make
 # it wrong.  Matched whole-word, never as a substring: "paid_amount" contains
@@ -1967,8 +2172,9 @@ UNIT_FREE_WORDS = frozenset(
 
 
 def _words_of(name: str) -> list[str]:
-    """Split a field name into its words: 'total_inr' -> ['total', 'inr']."""
-    return [part for part in re.split(r"[^a-z0-9]+", str(name).casefold()) if part]
+    """Split a field name into its words: 'total_inr' and 'totalInr' -> ['total', 'inr']."""
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(name))
+    return [part for part in re.split(r"[^a-z0-9]+", text.casefold()) if part]
 
 
 def _is_unit_free(name: str) -> bool:
@@ -2013,11 +2219,12 @@ def _converted_twin(field: str, fields: Sequence[str], marks: Sequence[str]) -> 
 
 
 def _looks_like_unit_field(name: str) -> bool:
-    """Is this field the one that says which currency / unit a row is in?"""
-    low = str(name).casefold()
-    if low in ("unit", "units"):
-        return False  # a quantity, not a unit of measure
-    return any(word in low for word in UNIT_FIELD_WORDS)
+    """Is this field the one that says which currency / unit a row is in?
+
+    Whole words only: 'base_currency' is one, 'current_price' is not (it
+    holds prices, and treating it as a unit flagged every holdings total).
+    """
+    return any(word in UNIT_FIELD_WORDS for word in _words_of(name))
 
 
 def unit_mix_notes(
@@ -2135,6 +2342,14 @@ def _next_offset(offset: int, returned: int, total: int) -> int | None:
     return position if position < total else None
 
 
+def _record_pattern(path: Sequence[Any]) -> tuple | None:
+    """The records a wildcard path reads a field of: the path up to its last ``*``."""
+    stars = [position for position, element in enumerate(path) if element == "*"]
+    if not stars or stars[-1] == len(path) - 1:
+        return None
+    return tuple(path[: stars[-1] + 1])
+
+
 def _fit_items(items: list[Any], budget: int) -> list[Any]:
     """Drop items from the end until the list fits into ``budget`` tokens."""
     while items and estimate_tokens(items) > budget:
@@ -2173,9 +2388,39 @@ def _fit_window(window: list, shape_one: Any, depth: int, budget: int) -> tuple[
     return kept, "; ".join(notes) or None
 
 
-def _group_value(value: Any) -> Any:
-    """The value used as a group key; objects and lists become text."""
-    if value is MISSING:
+_ID_LIKE_RE = re.compile(r"[+-]?0\d+")
+
+
+def _group_identity(value: Any) -> Any:
+    """What makes two values "the same" for group_by, distinct and value_counts.
+
+    The same rule a filter and a join already use: case, outer and repeated
+    spaces, and the way a plain number is written ("1,000" and 1000) do not
+    split a group.  Ids keep their leading zeros, and objects and lists are
+    compared whole.  ``None`` means "no value".
+    """
+    if value is MISSING or value is None or (isinstance(value, float) and math.isnan(value)):
+        return None
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, (dict, list)):
+        return ("json", compact_json(value))
+    if isinstance(value, (int, float, Decimal)):
+        converted = to_number(value)
+        return ("number", converted.value) if converted.status == "ok" else ("text", normalise_text(value))
+    if isinstance(value, str):
+        text = value.strip()
+        if not _ID_LIKE_RE.fullmatch(text) and not (text.isdigit() and len(text) > 15):
+            converted = to_number(text)
+            if converted.status == "ok" and converted.note in (None, "thousand separators removed"):
+                return ("number", converted.value)
+        return ("text", normalise_text(value))
+    return ("text", normalise_text(value))
+
+
+def _group_display(value: Any) -> Any:
+    """How a group key is shown: the value itself, objects and lists as short text."""
+    if value is MISSING or (isinstance(value, float) and math.isnan(value)):
         return None
     if isinstance(value, (dict, list)):
         return compact_json(value)[:60]
@@ -2221,20 +2466,25 @@ def _run_metric(metric: Metric, rows: list[Row], report: FilterReport) -> tuple[
     raw = [value for _, value in pairs]
 
     if metric.op in ("distinct", "count_distinct", "value_counts"):
-        present = [value for value in raw if value is not MISSING and value is not None]
+        present = [value for value in raw if value is not MISSING and _group_identity(value) is not None]
         missing = len(raw) - len(present)
-        if metric.op == "value_counts":
-            counts = Counter(_group_value(value) for value in present)
-            return [{"value": value, "count": count} for value, count in counts.most_common(20)], (len(present), missing, 0)
-        distinct = []
-        seen = set()
+        counts: Counter = Counter()
+        first_seen: dict[Any, Any] = {}
         for value in present:
-            marker = _group_value(value)
-            if marker not in seen:
-                seen.add(marker)
-                distinct.append(value if not isinstance(value, (dict, list)) else marker)
+            identity = _group_identity(value)
+            counts[identity] += 1
+            first_seen.setdefault(identity, _group_display(value))
         if metric.op == "count_distinct":
-            return len(distinct), (len(present), missing, 0)
+            return len(counts), (len(present), missing, 0)
+        if metric.op == "value_counts":
+            top = [{"value": first_seen[identity], "count": count} for identity, count in counts.most_common(20)]
+            if len(counts) > 20:
+                # Say what was left out, with its count, so the counts shown
+                # still add up to every value and nothing reads as complete.
+                rest = sum(count for _, count in counts.most_common()[20:])
+                top.append({"value": f"... +{len(counts) - 20} more values", "count": rest})
+            return top, (len(present), missing, 0)
+        distinct = list(first_seen.values())
         return (distinct[:50], (len(present), missing, 0)) if len(distinct) <= 50 else (
             distinct[:50] + [f"... +{len(distinct) - 50} more"],
             (len(present), missing, 0),
@@ -2243,6 +2493,7 @@ def _run_metric(metric: Metric, rows: list[Row], report: FilterReport) -> tuple[
     numbers: list[Decimal] = []
     integral = True
     missing = invalid = 0
+    currencies: set[str] = set()
     for row, value in pairs:
         if value is MISSING:
             missing += 1
@@ -2251,12 +2502,16 @@ def _run_metric(metric: Metric, rows: list[Row], report: FilterReport) -> tuple[
         if converted.status == "ok":
             numbers.append(converted.value)
             integral = integral and converted.integral
+            if converted.currency:
+                currencies.add(converted.currency)
         elif converted.status == "missing":
             missing += 1
             report.add("field_missing", field_label(label), {"path": row.meta.get("_path"), "value": _example_snippet(value), "reason": converted.reason})
         else:
             invalid += 1
             report.add("not_numeric", field_label(label), {"path": row.meta.get("_path"), "value": _example_snippet(value), "reason": converted.reason})
+    if currencies:
+        report.currencies.setdefault(field_label(label), set()).update(currencies)
 
     if not numbers:
         # min / max also work on text and dates, not only on numbers.
@@ -2341,6 +2596,9 @@ def _merge_rows(left: Row, right: Row | None, key: str) -> Row:
     if isinstance(left.record, dict):
         merged.update({str(name): value for name, value in left.record.items()})
     merged.update(left.computed)
+    for name, value in left.meta.items():
+        if not name.startswith("_"):
+            merged.setdefault(name, value)  # the ids of the records the left row sits in
     if right is not None and isinstance(right.record, dict):
         for name, value in right.record.items():
             name = str(name)

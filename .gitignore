@@ -1,0 +1,13 @@
+# Secrets: API keys live in .env and must never be committed.
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+test.py
+tests/
+
+# Saved test runs: they hold client data and the full message history.
+debug_runs/

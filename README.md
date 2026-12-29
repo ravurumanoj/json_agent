@@ -86,6 +86,7 @@ service.ask(
     sources=None,          # files, bytes, uploads, dicts or lists
     mode="auto",           # "auto" | "single" | "multi"
     datasets=None,         # already-loaded datasets to add
+    instructions=None,     # your own instructions for this question
 )
 ```
 
@@ -97,6 +98,35 @@ service.ask(
 
 There is an `await service.aask(...)` with the same arguments, for FastAPI.
 
+### Your own instructions
+
+Business definitions, house conventions, tone: pass them as plain text. Set
+them once on the service and add more per question. Both go into the system
+prompt, and to any sub-agents:
+
+```python
+service = JsonAgentService(
+    llm=claude_client, model="claude-sonnet-4-6",
+    instructions=(
+        "The reader is a relationship manager. Write INR amounts in lakhs and crores.\n"
+        "'Profit' means total_pnl_including_income unless the question says otherwise."
+    ),
+)
+result = service.ask(question, sources={"client": client_json},
+                     instructions="Answer for client CL-002 only.")
+```
+
+They cannot relax the rules on numbers: every figure still has to come from a
+tool, and `verified` still checks it. `JsonAgent` and `create_json_agent` take
+the same `instructions=`.
+
+Use them for what the data does not say: which fields make up a total, what a
+business word means for your book. In testing on client portfolios, a P&L
+breakdown the model kept getting wrong added up exactly once the formula was
+given here (`"total_pnl = realized_pnl + unrealized_pnl + dividend_income +
+cash_interest_income - management_fees_paid; transaction fees are inside cost
+basis"`).
+
 ---
 
 ## Bringing your own LLM
@@ -107,18 +137,40 @@ No LLM library is bundled. These are recognised automatically:
 |---|---|
 | A LangChain chat model | `bind_tools` + `invoke` |
 | An OpenAI-compatible client | `chat.completions.create` — also vLLM, Ollama, LM Studio, TGI, Azure and most gateways, via `base_url` |
+| An Anthropic client | `messages.create` — `Anthropic` or `AsyncAnthropic`, direct or through a gateway; pass `model=` |
 | A text-only model | callable with one string, or an `invoke` / `predict` / `complete` / `generate` method |
 | Your own function | the signature below |
 
-Anything else **raises at construction** with a message listing these options,
-rather than being driven as a text model and failing later.
+Anything else **raises at construction** — of the agent and of `JsonAgentService`
+— with a message listing these options, rather than being driven as a text
+model and failing later.
+
+An Anthropic client is sent `max_tokens=8192`. To change it, pass the adapter
+instead of the client:
+
+```python
+from json_agent_module import AnthropicClientAdapter
+
+llm = AnthropicClientAdapter(claude_client, "claude-sonnet-4-6", max_tokens=16000)
+service = JsonAgentService(llm=llm)
+```
+
+**Give the client its own timeout, below `timeout_seconds`.** A synchronous
+client's call runs in a worker thread that the agent's time limit cannot stop.
+With the SDK default of 600 s, one stalled gateway call ends the run as
+`partial` and leaves the thread waiting for minutes more. With a short timeout
+the SDK retries the call instead:
+
+```python
+claude_client = Anthropic(api_key=key, base_url=gateway_url, timeout=120, max_retries=1)
+```
 
 ### Which way in
 
 | Your situation | What to pass |
 |---|---|
-| A plain OpenAI-compatible or LangChain client | the client itself — nothing to write |
-| A provider we do not recognise: Anthropic, Bedrock, Gemini, an on-prem model | your own function |
+| A plain OpenAI-compatible, Anthropic or LangChain client | the client itself — nothing to write |
+| A provider we do not recognise: Bedrock, Gemini, an on-prem model | your own function |
 | **You already have LLM code** — a service or router that picks the model, falls back, retries, carries per-tenant identity or tracing | your own function, calling that service |
 
 The last row is the common one inside a company codebase, and the reason this
@@ -133,7 +185,7 @@ few lines instead and the agent uses it exactly as it is.
 
 ### Your own function
 
-The way to use a provider we do not recognise — Anthropic, Bedrock, Gemini, a
+The way to use a provider we do not recognise — Bedrock, Gemini, a
 company gateway, or an in-house router with its own fallback logic:
 
 ```python
@@ -153,7 +205,7 @@ nothing from this package needs importing, so your code never depends on a
 version of ours. An `async def` works too and is awaited directly.
 
 The message conversions ship with the agent, so the only part you write is the
-call:
+call — for example, when your Anthropic calls go through code of your own:
 
 ```python
 from json_agent_module import to_anthropic, from_anthropic
@@ -263,6 +315,79 @@ Two are control tools, used to steer the loop rather than touch data:
 `join_records` is how a question spanning two files gets answered without
 loading either of them into the prompt.
 
+Some behaviours worth knowing:
+
+- `query_records` / `join_records` take `depth` (default 1) for how far nested
+  values in each row are expanded; `get_values` takes `max_chars` to read a long
+  text whole.
+- `save_as` keeps **only the rows you asked for** when `limit` or `offset` is
+  set — a saved top 5 holds 5 rows — and every matching row otherwise. Rows are
+  saved whole (no stubs, no shortened text), and a dataset you passed in can
+  never be replaced by one.
+- `aggregate` groups page with `offset`; `value_counts` ends with a
+  `"... +N more values"` entry whose count makes the counts add up.
+- `group_by`, `distinct` and `value_counts` treat `"Equity"`, `"equity"` and
+  `"Equity "` as one value — the same rule filters and joins use — and say so.
+- Amounts are read the way finance data writes them: `"12,34,567"` (Indian
+  grouping), `"INR 1,00,000"`, `"Rs. 5,000/-"`, `"(500)"`. A total over values
+  naming different currencies comes with a warning. `round()` rounds half up,
+  as Excel does.
+
+---
+
+## Nested data and depth
+
+The agent is built for data you would never paste into a prompt — nested API
+responses included. The model never receives a dataset whole: it reads the
+schema, then fetches only the parts the question needs, at the depth it needs.
+**Depth is a view, never a limit on the data**: a value five levels down is one
+`get_values` call on its path away, and every calculation runs over all of the
+data, not over what one result showed.
+
+What can hold something back, and what to do about it:
+
+| What | Default | What happens | Where to change it |
+|---|---|---|---|
+| nested parts in one tool result | per call | shown as a stub `{"_type": "object", "_keys": 7}` | the model asks again with a deeper `depth` or path |
+| long text in a tool result | `max_text_chars=400` | cut with a visible `... (+N chars)` | config, or `get_values` `max_chars` per call |
+| one tool result | `max_tool_result_tokens=6000` | rows past the budget are left out, with a note naming what to ask for next | config |
+| keys of one object in the system prompt | `schema_max_keys=50` | the rest are counted; `get_schema` lists them | config |
+| list items the schema describes in detail | `schema_sample_size=500` | later items' fields are still listed, flagged as rare | config |
+| levels in the system-prompt schema | `schema_max_depth=6` | deeper levels via `get_schema` | config |
+
+API responses also carry what no question needs: fields that are always null,
+links, audit trails, paging metadata. Two settings remove them **once, before
+the run**, so they cost nothing in the schema or in any result; your own
+objects are not changed:
+
+```python
+config = JsonAgentConfig(
+    drop_null_fields=True,                          # keys whose value is null (or NaN)
+    exclude_fields=["_links", "meta", "data.*.audit"],  # a name anywhere, or a dotted path
+)
+service = JsonAgentService(llm=claude_client, model="claude-sonnet-4-6", config=config)
+
+result = service.ask(
+    "Which of this client's holdings lost the most since purchase?",
+    sources={"client": client_json, "portfolio": portfolio_json},   # name each response
+)
+```
+
+Only object keys are removed, never list items, so positions keep their
+meaning. A null that carries meaning (say `closing_date: null` for an open
+account) is better left in: keep `drop_null_fields` off and let the model see it.
+
+**Rows keep their parents' ids.** A record reached through nested lists - a
+holding under `clients[*].portfolios[*]` - carries the id fields of the records
+above it (`client_id`, `portfolio_id`; any field named `*_id` or `*Id`). They can
+be used in `where` and `group_by`, and they are in every row a query returns and
+in every `search` match, so a client-wise breakup is one `aggregate` call and a
+figure is never matched to its client by position.
+
+Pass in-memory JSON as `{name: data}`. A bare list of dicts is read as **one**
+dataset (a list of records), which is right for records and wrong for several
+separate responses.
+
 ---
 
 ## How one run works
@@ -298,7 +423,7 @@ recorded in `result.debug.overrides`.
 | `status` | `success`, `partial`, `llm_error`, `invalid_input` or `timeout`. |
 | `stopped_reason` | Why the loop ended. |
 | `answer` | The structured `final_answer`: key values, evidence, and anything unavailable. |
-| `verified` | Python checked every evidence path exists and every number came from a tool result. |
+| `verified` | Python checked every evidence path exists, and that every figure the answer states — in `key_values` **and in the text** — came from a tool result. |
 | `citations` | The figures a tool worked out, and the ones no tool returned. |
 | `usage` | Calls, tokens, timings, cost. |
 | `debug` | Errors, steps, phases, overrides. |
@@ -308,8 +433,16 @@ recorded in `result.debug.overrides`.
 
 A note on the two that are easy to misread:
 
-- **`verified=False`** does not mean the answer is wrong. It means the answer
-  is still shown but could not be backed up against the data.
+- **`verified=False`** does not mean the answer is wrong. It means at least one
+  figure could not be backed up against the data; `citations` names it. A figure
+  may be rounded to the decimals it is written with (`19.1%` for 19.1234), and
+  formatted values (`"INR 10,36,920"`) are read; in the text, a size may stand
+  for a negative result ("fell by 5.2%"). Row numbers, years, the days of
+  written-out dates and the numbers in the question are not checked. In a run
+  that delegated, what the sub-agents' tools returned counts as returned. The
+  counts a tool reports beside its data (rows matched, values used) count as
+  returned; a number seen only in the schema summary does not — ranges there
+  describe a field, and on big lists come from a sample.
 - **`citations`** lists only figures that were *calculated*. Values read
   straight from the data are deliberately absent — that absence is the signal
   they come from the data as it stands.
@@ -338,7 +471,7 @@ nonsense value fails at construction.
 |---|---|---|
 | `max_iterations` | `15` | Maximum LLM turns in the loop. Raise for hard, multi-file questions; lower to cap spend. |
 | `max_parallel_tool_calls` | `8` | Tool calls run at the same time from one reply. |
-| `max_tool_result_tokens` | `6000` | Results bigger than this are **paged, never silently cut**. Raise if the agent keeps paging through large results. |
+| `max_tool_result_tokens` | `6000` | A bigger result is cut to fit, with a note naming what was left out and how to get it (`offset` for the next page, or the paths to ask for again). |
 | `timeout_seconds` | `300.0` | Wall clock for the whole run. Raise for big workbooks or multi-file work. |
 | `answer_style` | `"detailed"` | `"brief"` for a short summary, `"detailed"` for a fuller explanation. |
 
@@ -385,7 +518,9 @@ The defaults are about 90% of one Azure `gpt-5.4-mini` deployment quota
 (197 requests and 197,000 tokens per minute). **Set these from your own
 deployment's quota** — the token limit is normally the one you hit first. One
 rate limiter is shared by every agent in a service, so splitting a question
-across sub-agents does not multiply your request rate.
+across sub-agents does not multiply your request rate. It is safe across
+threads and event loops, and a call cut off by the time limit always gives
+its slot back.
 
 ### Schema and search sizes
 
@@ -400,11 +535,25 @@ across sub-agents does not multiply your request rate.
 Raise `schema_token_budget` and `schema_max_keys` for wide tables where the
 model needs to see more columns up front.
 
+### What the agent sees of nested data
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `schema_max_depth` | `6` | Levels of nesting in the schema summary of the system prompt. |
+| `max_text_chars` | `400` | Longest text shown whole in a tool result; longer text ends in `... (+N chars)`. |
+| `drop_null_fields` | `False` | Remove keys whose value is null (or NaN) before the run. |
+| `exclude_fields` | `[]` | Keys removed before the run: `"meta"` anywhere, or `"data.*.audit"` only there. |
+
+See [Nested data and depth](#nested-data-and-depth) for how these fit together.
+
 ### Loading files
 
 | Setting | Default | Purpose |
 |---|---|---|
 | `max_file_mb` | `200.0` | A bigger file is refused *before* it is read. |
+
+`JsonAgentService(..., cache_size=16)` keeps that many loaded files in memory,
+least recently used out first; `0` turns the cache off.
 
 ### Cost
 
@@ -427,7 +576,9 @@ Set both to have `result.usage.cost` filled in. Left unset, `cost` stays `None`
 ## Supported inputs
 
 `.json`, `.jsonl`, `.ndjson`, `.csv`, `.tsv`, `.txt`, `.xlsx`, `.xlsm`, `.xls`
-— plus DataFrames, and plain dicts and lists.
+— plus DataFrames, uploads (anything with `read()`, such as FastAPI's
+`upload.file`), and plain dicts and lists. A DataFrame or an upload can be
+passed on its own, in a list, or as `{name: source}`.
 
 Anything else gets a clear "unsupported format" error listing what *is*
 supported, rather than a parser traceback.
@@ -435,11 +586,16 @@ supported, rather than a parser traceback.
 While loading, the service:
 
 - cleans table-like data — headers, empty rows, leading zeros, dates, merged
-  cells, formulas;
+  cells — and says what it changed: rows with more cells than the header (often
+  an amount like `1,200` written without quotes in a CSV), the names of empty
+  columns it dropped, and formula cells saved without a value (a workbook
+  written by a program and never recalculated in Excel), which read as empty;
+- passes those notes to the model as well, so an answer can mention them;
 - survives bad files. A wrong extension, a corrupt file or an empty one never
   stops the others; that source just gets an `error` in its report;
-- caches by content hash, so a second question about the same files re-reads
-  nothing.
+- caches each file (by path, size and modification time; bytes by their hash),
+  so a second question about the same files re-reads nothing and rebuilds no
+  schema or search index.
 
 Everything stays in memory. Nothing is written to disk or to a database.
 
@@ -505,7 +661,17 @@ service = JsonAgentService(
 async def ask(question: str):
     result = await service.aask(question, sources=["data.xlsx"])
     return {"answer": result.response, "verified": result.verified}
+
+
+@app.post("/ask-file")
+async def ask_file(question: str, upload: UploadFile):
+    # The name carries the file type; upload.file is read in a worker thread.
+    result = await service.aask(question, sources={upload.filename: upload.file})
+    return {"answer": result.response, "verified": result.verified}
 ```
+
+`aask` reads and prepares the files in a worker thread, so the event loop keeps
+serving other requests while a big workbook loads.
 
 ### Checking what a run cost
 
@@ -557,6 +723,10 @@ results.
 
 The first five are the agent core and work on data already in memory. The
 service is optional and sits on top.
+
+`tests/test_json_agent_fixes.py` holds regression tests for the fixes described
+in NOTES.md section 13; run it with `python tests/test_json_agent_fixes.py` (no
+network, no LLM).
 
 `json_agent_llm.py` imports no LLM library at all — the caller's client is the
 only one involved, so nothing here can conflict with the version you have

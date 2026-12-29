@@ -11,8 +11,9 @@ sits on top and does the part before that:
   merged cells, formulas;
 * survives bad files - wrong extension, corrupt, empty, too big.  One bad
   file never stops the others; it gets an ``error`` in its report;
-* reports exactly what it loaded, and caches it by content hash, so asking
-  a second question about the same files re-reads nothing;
+* reports exactly what it loaded, and caches it - a file by its path, size
+  and modification time, bytes by their hash - so asking a second question
+  about the same files re-reads nothing and rebuilds no schema or index;
 * runs one agent, or several in parallel, over the loaded datasets, all
   sharing one rate limit.
 
@@ -38,27 +39,31 @@ Needs ``pandas`` (plus ``openpyxl`` for ``.xlsx`` and ``xlrd`` for ``.xls``).
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
+import inspect
 import io
 import json
 import math
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+import zipfile
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as time_of_day
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 try:  # as a package
     from .json_agent_core import JsonAgent, JsonAgentResult
-    from .json_agent_data import JsonAgentConfig, estimate_tokens, normalise_text, to_number
-    from .json_agent_llm import RateLimiter
+    from .json_agent_data import Dataset, JsonAgentConfig, estimate_tokens, normalise_text, prepare_data, to_number
+    from .json_agent_llm import RateLimiter, detect_adapter
 except ImportError:  # as loose files
     from json_agent_core import JsonAgent, JsonAgentResult  # type: ignore[no-redef]
-    from json_agent_data import JsonAgentConfig, estimate_tokens, normalise_text, to_number  # type: ignore[no-redef]
-    from json_agent_llm import RateLimiter  # type: ignore[no-redef]
+    from json_agent_data import Dataset, JsonAgentConfig, estimate_tokens, normalise_text, prepare_data, to_number  # type: ignore[no-redef]
+    from json_agent_llm import RateLimiter, detect_adapter  # type: ignore[no-redef]
 
 __all__ = ["JsonAgentService", "LoadError", "load_source", "SourceReport"]
 
@@ -152,6 +157,13 @@ def _read_source(source: Any, max_bytes: int) -> tuple[str, str, bytes | None, A
     if callable(read):
         name = getattr(source, "name", None) or getattr(source, "filename", None) or "upload"
         raw = read()
+        if inspect.isawaitable(raw):
+            # FastAPI's UploadFile itself reads asynchronously; this runs in a thread.
+            getattr(raw, "close", lambda: None)()
+            raise LoadError(
+                f"{name}: this upload can only be read with await; pass upload.file, "
+                "or the bytes from await upload.read()"
+            )
         if isinstance(raw, str):
             raw = raw.encode("utf-8")
         if len(raw) > max_bytes:
@@ -236,19 +248,24 @@ def _load_json(text: str, name: str, report: SourceReport) -> Any:
     if len(text) > ORJSON_FROM_BYTES:
         try:
             import orjson
-
-            data = orjson.loads(text)
-            report.warnings.append(
-                "read with orjson because the file is large; duplicate keys were not checked"
-            )
-            cleaned, replaced = _replace_non_finite(data)
-            if replaced:
-                report.warnings.append(f"{replaced} NaN / Infinity value(s) became null")
-            return cleaned
         except ImportError:
-            pass
-        except Exception as exc:
-            raise LoadError(f"{name}: the JSON is not valid ({exc})") from exc
+            orjson = None
+        if orjson is not None:
+            try:
+                data = orjson.loads(text)
+            except Exception:
+                # orjson refuses NaN and Infinity, which Python's own json
+                # writes by default.  The built-in parser below reads them, and
+                # names the line and column when the file really is broken.
+                pass
+            else:
+                report.warnings.append(
+                    "read with orjson because the file is large; duplicate keys were not checked"
+                )
+                cleaned, replaced = _replace_non_finite(data)
+                if replaced:
+                    report.warnings.append(f"{replaced} NaN / Infinity value(s) became null")
+                return cleaned
 
     duplicates: list[str] = []
 
@@ -316,7 +333,10 @@ def _load_jsonl(text: str, name: str, report: SourceReport) -> list:
         report.warnings.append(f"{len(bad)} line(s) were not valid JSON and were skipped (lines {bad[:5]})")
     if not records:
         raise LoadError(f"{name}: no valid JSON line was found")
-    return records
+    cleaned, replaced = _replace_non_finite(records)
+    if replaced:
+        report.warnings.append(f"{replaced} NaN / Infinity value(s) became null")
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +354,10 @@ def _csv_grid(text: str, name: str, report: SourceReport) -> list[list[Any]]:
         delimiter = "\t" if name.endswith(".tsv") or sample.count("\t") > sample.count(",") else ","
     if delimiter != ",":
         report.warnings.append(f"delimiter detected as {delimiter!r}")
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    # skipinitialspace: in "a, b" the space belongs to the separator.  Without
+    # it a quoted field after ", " is split at its own commas, and an id such
+    # as " 00123" escapes the leading-zero check and loses its zeros.
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter, skipinitialspace=True)
     return [list(row) for row in reader]
 
 
@@ -362,8 +385,9 @@ def _excel_grids(raw: bytes, name: str, suffix: str, report: SourceReport) -> di
 
     try:
         # data_only=True gives the last calculated value of a formula.  A file
-        # written by a script was never calculated, so those cells are empty;
-        # that is warned about rather than read as a missing value.
+        # written by a program and never opened in Excel has no such value, so
+        # those cells read as empty; _uncalculated_formulas counts them, so the
+        # report can say so instead of showing a column of blanks.
         workbook = load_workbook(io.BytesIO(raw), data_only=True, read_only=False)
     except Exception as exc:
         text = str(exc).lower()
@@ -391,7 +415,46 @@ def _excel_grids(raw: bytes, name: str, suffix: str, report: SourceReport) -> di
             report.warnings.append(f"sheet '{sheet.title}' has {len(hidden_rows)} hidden row(s), included")
         grids[sheet.title] = rows
     workbook.close()
+    uncalculated = _uncalculated_formulas(raw)
+    if uncalculated:
+        report.warnings.append(
+            f"{uncalculated} formula cell(s) have no saved value (the workbook was written by a program and "
+            "never recalculated in Excel), so they read as empty; open and save it in Excel, or export the "
+            "values, to read them"
+        )
     return grids
+
+
+# A cell of a sheet's XML, its formula and its saved value.  Prefixes such as
+# "x:" are allowed, since some writers use a namespace prefix.
+_XML_CELL_RE = re.compile(rb"<(?:\w+:)?c\b[^>]*?(?<!/)>(.*?)</(?:\w+:)?c>", re.S)
+_XML_FORMULA_RE = re.compile(rb"<(?:\w+:)?f\b")
+_XML_VALUE_RE = re.compile(rb"<(?:\w+:)?v>[^<]+</(?:\w+:)?v>")
+
+
+def _uncalculated_formulas(raw: bytes) -> int:
+    """How many formula cells were saved without a value.
+
+    openpyxl can only read the value Excel saved with a formula; a workbook
+    produced by a script has the formula and no value.  The sheet XML says
+    which cells those are, so they are counted straight from it.
+    """
+    count = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            for member in archive.namelist():
+                if not (member.startswith("xl/worksheets/") and member.endswith(".xml")):
+                    continue
+                xml = archive.read(member)
+                if b"<f" not in xml and b":f" not in xml:
+                    continue
+                for cell in _XML_CELL_RE.finditer(xml):
+                    body = cell.group(1)
+                    if _XML_FORMULA_RE.search(body) and not _XML_VALUE_RE.search(body):
+                        count += 1
+    except Exception:  # pragma: no cover - not a readable zip; openpyxl already read it
+        return count
+    return count
 
 
 def _is_blank(value: Any) -> bool:
@@ -428,25 +491,29 @@ def _clean_headers(row: Sequence[Any], report: SourceReport, where: str = "") ->
     """Tidy the column names: trim, de-duplicate, name the blank ones.
 
     Duplicates become ``Amount`` and ``Amount_2``; a blank becomes
-    ``column_3``.  Every rename is reported.
+    ``column_3``.  A made-up name never takes a name another column already
+    has, so no two columns can share a name and overwrite each other's
+    values.  Every rename is reported.
     """
+    raws = ["" if _is_blank(cell) else re.sub(r"\s+", " ", str(cell)).strip() for cell in row]
+    planned = {raw or f"column_{index + 1}" for index, raw in enumerate(raws)}
     names: list[str] = []
-    seen: dict[str, int] = {}
+    used: set[str] = set()
     renames: list[str] = []
-    for index, cell in enumerate(row):
-        raw = "" if _is_blank(cell) else re.sub(r"\s+", " ", str(cell)).strip()
+    for index, (cell, raw) in enumerate(zip(row, raws)):
         name = raw or f"column_{index + 1}"
         if raw != str(cell).strip() and raw:
             renames.append(f"{str(cell).strip()!r} -> {name!r}")
         if not raw:
             renames.append(f"blank column {index + 1} -> {name!r}")
-        if name in seen:
-            seen[name] += 1
-            new_name = f"{name}_{seen[name]}"
+        if name in used:
+            number = 2
+            while f"{name}_{number}" in used or f"{name}_{number}" in planned:
+                number += 1
+            new_name = f"{name}_{number}"
             renames.append(f"{name!r} -> {new_name!r} (duplicate)")
             name = new_name
-        else:
-            seen[name] = 1
+        used.add(name)
         names.append(name)
     if renames:
         report.warnings.append(
@@ -466,12 +533,13 @@ def _convert_column(values: list[Any], report: SourceReport, column: str, where:
     if not present:
         return [None] * len(values)
 
-    texts = [value for value in present if isinstance(value, str)]
+    texts = [value.strip() for value in present if isinstance(value, str)]
     # An id with a leading zero or more than 15 digits must stay text: past 15
-    # digits a float cannot hold the value exactly any more.
+    # digits a float cannot hold the value exactly any more.  Checked on the
+    # trimmed text, so " 00123" from a CSV written with ", " is caught too.
     if any(_LEADING_ZERO.fullmatch(text) or (text.isdigit() and len(text) > 15) for text in texts):
         report.warnings.append(where + f"column {column!r} kept as text (leading zeros or very long numbers)")
-        return [None if _is_blank(value) else str(value) for value in values]
+        return [None if _is_blank(value) else str(value).strip() for value in values]
 
     def convert(value: Any) -> Any:
         if _is_blank(value):
@@ -539,26 +607,38 @@ def _grid_to_records(
     where = f"sheet '{label}': " if label else ""
     note = lambda message: report.warnings.append(where + message)  # noqa: E731
 
-    rows = [row for row in grid if any(not _is_blank(cell) for cell in row)]
-    dropped = len(grid) - len(rows)
+    # Keep each row's number in the file / sheet, so a warning can point at it.
+    numbered = [(number, row) for number, row in enumerate(grid, start=1) if any(not _is_blank(cell) for cell in row)]
+    dropped = len(grid) - len(numbered)
     if dropped:
         note(f"{dropped} empty row(s) dropped")
-    if not rows:
+    if not numbered:
         return []
+    rows = [row for _, row in numbered]
 
     start = _find_header(rows) if header_row is None else header_row
     if start > 0:
         note(f"{start} title row(s) above the header were skipped")
     names = _clean_headers(rows[start], report, where)
-    body = rows[start + 1 :]
+    body = numbered[start + 1 :]
     if not body:
         return []
 
     width = len(names)
     columns: list[list[Any]] = [[] for _ in range(width)]
-    for row in body:
+    overflow: list[int] = []
+    for number, row in body:
         for index in range(width):
             columns[index].append(row[index] if index < len(row) else None)
+        if any(not _is_blank(cell) for cell in row[width:]):
+            overflow.append(number)
+    if overflow:
+        # Usually an amount such as 1,200 written without quotes in a CSV:
+        # every value after it moves one column to the right.
+        note(
+            f"{len(overflow)} row(s) have more filled cells than the header has columns; the extra cells "
+            f"were dropped and the values of those rows may sit in the wrong columns (rows {overflow[:5]})"
+        )
 
     keep: list[int] = []
     for index, column in enumerate(columns):
@@ -566,7 +646,12 @@ def _grid_to_records(
             continue
         keep.append(index)
     if len(keep) < width:
-        note(f"{width - len(keep)} empty column(s) dropped")
+        empty = [names[index] for index in range(width) if index not in set(keep)]
+        note(
+            f"{len(empty)} empty column(s) dropped: "
+            + ", ".join(repr(name) for name in empty[:10])
+            + (" ..." if len(empty) > 10 else "")
+        )
 
     converted = {names[index]: _convert_column(columns[index], report, names[index], where) for index in keep}
     found = [names[index] for index in keep]
@@ -696,18 +781,25 @@ class JsonAgentService:
     """Answers questions about files, with one agent or several.
 
     One service can serve many requests.  The only shared state is the load
-    cache and the rate limiter, both protected by a lock, so it is safe to use
-    from a web app.  ``aask`` is fully async; ``ask`` is safe in a thread
-    pool.
+    cache and the rate limiter, both safe across threads, so it is safe to use
+    from a web app.  ``aask`` loads and prepares in a worker thread, so the
+    event loop stays free; ``ask`` is safe in a thread pool.
 
     Args:
-        llm: the model object, as for :class:`JsonAgent`.
-        model: the deployment / model name, needed for a raw OpenAI client.
+        llm: the model object, as for :class:`JsonAgent`.  Checked here, so an
+            object the agent cannot drive fails at once, not on the first question.
+        model: the deployment / model name, needed for a raw OpenAI or Anthropic client.
         config: limits.  The rate limits default to about 90% of one Azure
             gpt-5.4-mini quota; set them from your own deployment's.
         verbose: ``False``, ``True`` or ``2``.
         limiter: share one limiter across several services if they use the
             same deployment.
+        excel_sheets_as_datasets: one dataset per sheet instead of per workbook.
+        cache_size: how many loaded files are kept in memory (least recently
+            used first out); ``0`` turns the cache off.
+        instructions: your own instructions for every question - business
+            definitions, conventions, tone.  ``ask`` / ``aask`` can add more
+            per question.
 
     Example:
         >>> service = JsonAgentService(llm=llm, model="gpt-5.4-mini")      # doctest: +SKIP
@@ -722,6 +814,8 @@ class JsonAgentService:
         verbose: bool | int = False,
         limiter: RateLimiter | None = None,
         excel_sheets_as_datasets: bool = False,
+        cache_size: int = 16,
+        instructions: str | None = None,
     ):
         # excel_sheets_as_datasets splits a workbook with many unrelated sheets
         # into one dataset per sheet.  The default keeps a workbook together,
@@ -729,8 +823,11 @@ class JsonAgentService:
         self.llm = llm
         self.model = model
         self.config = config or JsonAgentConfig()
+        self.adapter = detect_adapter(llm, model)
         self.verbose = verbose
         self.excel_sheets_as_datasets = excel_sheets_as_datasets
+        self.cache_size = max(0, int(cache_size))
+        self.instructions = instructions
         # One limiter for every agent of this service, so the quota is shared
         # by the main agent, the sub-agents and the compaction calls.
         self.limiter = limiter or RateLimiter(
@@ -738,7 +835,11 @@ class JsonAgentService:
             self.config.tokens_per_minute,
             self.config.max_concurrent_llm_calls,
         )
-        self._cache: dict[str, tuple[dict[str, Any], SourceReport]] = {}
+        # key -> (datasets as loaded, the report, the Dataset objects built on
+        # them, what drop_null_fields / exclude_fields removed).  Keeping the
+        # Dataset objects is what makes a second question skip the schema,
+        # the search index and the size count, not only the parsing.
+        self._cache: OrderedDict[str, tuple[dict[str, Any], SourceReport, dict[str, Dataset], dict[str, dict]]] = OrderedDict()
         self._lock = threading.Lock()
 
     # -- loading -----------------------------------------------------------
@@ -752,40 +853,48 @@ class JsonAgentService:
 
         Returns:
             ``({dataset name: data}, [report per source])``.  A source that
-            failed has ``error`` set in its report and no dataset.
+            failed has ``error`` set in its report and no dataset.  With
+            ``drop_null_fields`` or ``exclude_fields`` set, the data is what
+            is left after them.
         """
+        datasets, reports, _ = self._load(sources)
+        return datasets, reports
+
+    def _load(self, sources: Any) -> tuple[dict[str, Any], list[SourceReport], dict[str, Dataset]]:
+        """:meth:`load`, plus a ready :class:`Dataset` for every dataset."""
         items = self._as_items(sources)
         datasets: dict[str, Any] = {}
+        objects: dict[str, Dataset] = {}
         reports: list[SourceReport] = []
         seen_hashes: dict[str, str] = {}
 
         for name, source in items:
-            key = self._cache_key(source)
+            key = self._cache_key(source, name)
+            built: dict[str, Dataset] | None = None
             try:
-                if key is not None:
-                    if key in seen_hashes:
-                        reports.append(
-                            SourceReport(
-                                dataset_name=seen_hashes[key],
-                                warnings=["the same file was passed twice; it was loaded once"],
-                            )
+                if key is not None and key in seen_hashes:
+                    reports.append(
+                        SourceReport(
+                            dataset_name=seen_hashes[key],
+                            warnings=["the same file was passed twice; it was loaded once"],
                         )
-                        continue
-                    with self._lock:
-                        cached = self._cache.get(key)
-                    if cached is not None:
-                        loaded, report = dict(cached[0]), cached[1]
-                        report = SourceReport(**{**report.__dict__, "warnings": report.warnings + ["loaded from cache"]})
-                    else:
-                        loaded, report = load_source(
-                            source, name, self.config.max_file_mb, self.excel_sheets_as_datasets
-                        )
-                        with self._lock:
-                            self._cache[key] = (loaded, report)
+                    )
+                    continue
+                cached = self._cache_get(key) if key is not None else None
+                if cached is not None:
+                    loaded, pristine, built, removed = cached
+                    loaded = dict(loaded)
+                    report = replace(pristine, warnings=pristine.warnings + ["loaded from cache"])
                 else:
                     loaded, report = load_source(
                         source, name, self.config.max_file_mb, self.excel_sheets_as_datasets
                     )
+                    loaded, removed = self._clean(loaded, report)
+                    if key is not None:
+                        built = {}
+                        # A copy of the report goes in, so what this request
+                        # adds to it (a rename) does not stick to later ones.
+                        self._cache_put(key, (loaded, replace(report, warnings=list(report.warnings)), built, removed))
             except LoadError as error:
                 reports.append(SourceReport(dataset_name=name or "data", error=str(error)))
                 continue
@@ -805,6 +914,7 @@ class JsonAgentService:
                 if final != dataset_name:
                     report.warnings.append(f"renamed to '{final}' because '{dataset_name}' was taken")
                 renamed[final] = value
+                objects[final] = self._dataset(built, final, dataset_name, value, removed.get(dataset_name))
             datasets.update(renamed)
             report.dataset_name = ", ".join(renamed)
             if key is not None:
@@ -820,38 +930,114 @@ class JsonAgentService:
                 )
                 break
 
-        return datasets, reports
+        return datasets, reports, objects
+
+    def _dataset(
+        self, built: dict[str, Dataset] | None, final: str, original: str, data: Any, removed: dict | None
+    ) -> Dataset:
+        """The Dataset for one loaded dataset, reused from the cache when it is there."""
+        if built is None or final != original:
+            return Dataset(final, data, self.config, removed=removed)
+        with self._lock:
+            dataset = built.get(original)
+            if dataset is None:
+                dataset = built[original] = Dataset(original, data, self.config, removed=removed)
+        return dataset
+
+    def _clean(self, loaded: dict[str, Any], report: SourceReport) -> tuple[dict[str, Any], dict[str, dict]]:
+        """Apply ``drop_null_fields`` / ``exclude_fields`` once, at load, and report it."""
+        if not (self.config.drop_null_fields or self.config.exclude_fields):
+            return loaded, {}
+        cleaned: dict[str, Any] = {}
+        removed_by_name: dict[str, dict] = {}
+        for name, value in loaded.items():
+            data, removed = prepare_data(value, self.config.drop_null_fields, self.config.exclude_fields)
+            cleaned[name] = data
+            removed_by_name[name] = removed
+            where = f"{name}: " if len(loaded) > 1 else ""
+            if removed.get("null_fields"):
+                report.warnings.append(f"{where}{removed['null_fields']} null field(s) removed (drop_null_fields)")
+            if removed.get("excluded"):
+                shown = ", ".join(f"{entry} x{count}" for entry, count in list(removed["excluded"].items())[:8])
+                report.warnings.append(f"{where}excluded field(s) removed: {shown}")
+        report.est_tokens_if_sent_whole = sum(estimate_tokens(value) for value in cleaned.values())
+        return cleaned, removed_by_name
+
+    def _cache_get(self, key: str) -> tuple | None:
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is not None:
+                self._cache.move_to_end(key)
+            return entry
+
+    def _cache_put(self, key: str, entry: tuple) -> None:
+        """Keep a loaded source, dropping the least recently used past ``cache_size``.
+
+        Without a bound, a long-running service that sees many files would
+        hold every one of them in memory for good.
+        """
+        if self.cache_size <= 0:
+            return
+        with self._lock:
+            self._cache[key] = entry
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+
+    @staticmethod
+    def _is_source(item: Any) -> bool:
+        """Is this one thing that is read as one source - a path, bytes, an
+        upload (anything with ``read``) or a DataFrame?"""
+        return (
+            isinstance(item, (str, Path, bytes, bytearray))
+            or callable(getattr(item, "read", None))
+            or type(item).__name__ == "DataFrame"
+        )
 
     @staticmethod
     def _as_items(sources: Any) -> list[tuple[str | None, Any]]:
-        """Normalise the ``sources`` argument into ``[(name, source), ...]``."""
+        """Normalise the ``sources`` argument into ``[(name, source), ...]``.
+
+        An upload or a DataFrame is one source on its own, never something to
+        iterate - iterating would read an upload line by line, and a DataFrame
+        column name by column name.
+        """
         if sources is None:
             return []
         if isinstance(sources, Mapping):
             return [(str(name), value) for name, value in sources.items()]
-        if isinstance(sources, (str, Path, bytes, bytearray)) or not isinstance(sources, Iterable):
+        if JsonAgentService._is_source(sources) or not isinstance(sources, Iterable):
             return [(None, sources)]
         if isinstance(sources, list):
             # A bare list could be one JSON dataset or a list of sources.
-            if all(isinstance(item, (str, Path, bytes, bytearray, Mapping)) for item in sources) and any(
-                isinstance(item, (str, Path, bytes, bytearray)) for item in sources
+            is_source = JsonAgentService._is_source
+            if all(isinstance(item, Mapping) or is_source(item) for item in sources) and any(
+                is_source(item) for item in sources
             ):
                 return [(None, item) for item in sources]
             return [(None, sources)]
         return [(None, item) for item in sources]
 
     @staticmethod
-    def _cache_key(source: Any) -> str | None:
-        """Content hash of a file, so the same file is read only once."""
+    def _cache_key(source: Any, name: str | None = None) -> str | None:
+        """What identifies a loaded source, so the same file is read only once.
+
+        A path by where it is, its size and when it last changed; bytes by
+        their hash.  The dataset name is part of it: the same file asked for
+        under another name is loaded under that name.
+        """
+        named = f"|{name}" if name else ""
         if isinstance(source, (str, Path)):
             path = Path(source)
             try:
                 stat = path.stat()
             except OSError:
                 return None
-            return hashlib.sha256(f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
+            return hashlib.sha256(f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}{named}".encode()).hexdigest()
         if isinstance(source, (bytes, bytearray)):
-            return hashlib.sha256(bytes(source)).hexdigest()
+            digest = hashlib.sha256(bytes(source))
+            digest.update(named.encode())
+            return digest.hexdigest()
         return None
 
     # -- asking ------------------------------------------------------------
@@ -862,17 +1048,22 @@ class JsonAgentService:
         sources: Any = None,
         mode: str = "auto",
         datasets: Mapping[str, Any] | None = None,
+        instructions: str | None = None,
     ) -> JsonAgentResult:
         """Load the sources and answer the question (synchronous).
 
         Args:
             question: what to answer.
-            sources: files, bytes, uploads, dicts or lists.
+            sources: files, bytes, uploads, DataFrames, dicts or lists - or
+                ``{name: source}`` to name the datasets yourself, which is the
+                clearest way to pass JSON you already have, such as API responses.
             mode: ``auto`` (the LLM chooses one agent or several),
                 ``single`` (always one agent) or ``multi`` (always split).
             datasets: already-loaded datasets to add to the loaded ones.
+            instructions: your own instructions for this question, added to
+                the ones the service was created with.
         """
-        agent, reports, failure = self._prepare(sources, datasets, mode)
+        agent, reports, failure = self._prepare(sources, datasets, mode, instructions)
         if failure is not None:
             return failure
         result = agent.run(question)
@@ -885,9 +1076,14 @@ class JsonAgentService:
         sources: Any = None,
         mode: str = "auto",
         datasets: Mapping[str, Any] | None = None,
+        instructions: str | None = None,
     ) -> JsonAgentResult:
-        """Load the sources and answer the question (asynchronous, for FastAPI)."""
-        agent, reports, failure = self._prepare(sources, datasets, mode)
+        """Load the sources and answer the question (asynchronous, for FastAPI).
+
+        Reading files is blocking work, so it runs in a worker thread and the
+        event loop keeps serving other requests meanwhile.
+        """
+        agent, reports, failure = await asyncio.to_thread(self._prepare, sources, datasets, mode, instructions)
         if failure is not None:
             return failure
         result = await agent.arun(question)
@@ -895,7 +1091,7 @@ class JsonAgentService:
         return result
 
     def _prepare(
-        self, sources: Any, datasets: Mapping[str, Any] | None, mode: str
+        self, sources: Any, datasets: Mapping[str, Any] | None, mode: str, instructions: str | None = None
     ) -> tuple[JsonAgent | None, list[SourceReport], JsonAgentResult | None]:
         """Load everything and build the agent, or explain why we cannot.
 
@@ -903,9 +1099,13 @@ class JsonAgentService:
         ``invalid_input`` with each file's reason rather than as an
         exception.
         """
-        loaded, reports = self.load(sources)
+        loaded, reports, objects = self._load(sources)
         if datasets:
-            loaded.update(dict(datasets))
+            # Handed over as they are: the agent applies drop_null_fields /
+            # exclude_fields to them itself.
+            for name, value in dict(datasets).items():
+                loaded[name] = value
+                objects[name] = value
 
         if not loaded:
             failed = [f"{report.dataset_name}: {report.error}" for report in reports if report.error]
@@ -926,19 +1126,49 @@ class JsonAgentService:
             )
 
         agent = JsonAgent(
-            self.llm,
-            datasets=loaded,
+            self.adapter,
+            datasets=objects,
             verbose=self.verbose,
             model=self.model,
             config=self.config,
             limiter=self.limiter,
             name="service",
             mode=mode,
+            instructions="\n".join(part for part in (self.instructions, instructions) if part) or None,
         )
+        context: list[str] = []
         failed = [report for report in reports if report.error]
         if failed:
             # The agent is told which files are missing, so the answer can say so.
-            agent.extra_context = "Some sources could not be loaded: " + "; ".join(
-                f"{report.dataset_name} ({report.error})" for report in failed
+            context.append(
+                "Some sources could not be loaded: "
+                + "; ".join(f"{report.dataset_name} ({report.error})" for report in failed)
             )
+        notes = self._load_notes(reports)
+        if notes:
+            context.append(notes)
+        if context:
+            agent.extra_context = "\n".join(context)
         return agent, reports, None
+
+    @staticmethod
+    def _load_notes(reports: Sequence[SourceReport]) -> str | None:
+        """What loading changed or noticed, for the model to take into account.
+
+        A dropped column, a shifted row or a formula with no value is something
+        an answer may have to mention; leaving it in the load report alone
+        hides it from the one reading the data.
+        """
+        skip = ("loaded from cache", "the same file was passed twice", "delimiter detected", "read with orjson")
+        lines = []
+        for report in reports:
+            if report.error:
+                continue
+            useful = [warning for warning in report.warnings if not warning.startswith(skip)]
+            if useful:
+                lines.append(
+                    f"- {report.dataset_name}: " + "; ".join(useful[:6]) + (" ..." if len(useful) > 6 else "")
+                )
+        if not lines:
+            return None
+        return ("Loading notes - what was changed or noticed while the data was read:\n" + "\n".join(lines))[:2000]
