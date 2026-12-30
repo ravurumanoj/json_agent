@@ -1373,29 +1373,68 @@ class Verbose:
             except Exception:
                 self._console = None
         self.log = logging.getLogger(f"json_agent.{name}")
+        # A sub-agent's lines carry its task, so they can be told from the
+        # parent's while several run at the same time.
+        self.prefix = f"{name} | " if name.startswith("task-") else ""
 
-    def write(self, text: str, style: str | None = None) -> None:
-        """Print one line, falling back to plain text when rich is missing."""
+    def write(self, text: str, style: str | None = None, markup: bool = False) -> None:
+        """Print one line, falling back to plain text when rich is missing.
+
+        Text is printed as it is: rich markup is used only for the headers
+        written here (``markup=True``).  Before, every line went through it, so
+        a label such as ``[llm agent]`` was taken for a style tag and vanished,
+        and any ``[...]`` in the data was at risk.
+        """
+        if self.prefix:
+            lead = len(text) - len(text.lstrip("\n"))
+            text = text[:lead] + self.prefix + text[lead:]
         self.log.info(text)
         if not self.level:
             return
         if self._console is not None:
-            self._console.print(text, style=style, highlight=False, soft_wrap=True)
+            self._console.print(text, style=style, highlight=False, soft_wrap=True, markup=markup, emoji=False)
         else:  # plain terminals may not handle every character
             try:
                 print(text)
             except UnicodeEncodeError:  # pragma: no cover - console dependent
                 print(text.encode("ascii", "replace").decode("ascii"))
 
+    def question(self, question: str) -> None:
+        """The question, once at the start of a run."""
+        if self._console is not None and self.level:
+            from rich.markup import escape
+
+            self.write(f"[bold]question:[/bold] {escape(question)}", markup=True)
+        else:
+            self.write(f"question: {question}")
+
     def turn(self, iteration: int, phase: str, thought: str | None) -> None:
         if not self.level:
             return
-        self.write(f"\n[bold]step {iteration}[/bold] | phase {phase}" if self._console else f"\nstep {iteration} | phase {phase}")
+        if self._console is not None:
+            self.write(f"\n[bold]step {iteration}[/bold] | phase {phase}", markup=True)
+        else:
+            self.write(f"\nstep {iteration} | phase {phase}")
         if thought:
             self.write(f"  thought: {thought}")
 
     def tool(self, call: "ToolCallRequest", result: ToolResult, ms: float, parallel: bool) -> None:
         if not self.level:
+            return
+        arguments_in = call.arguments if isinstance(call.arguments, dict) else {}
+        if call.name in ("next_step", "final_answer"):
+            # The model's decisions: nothing ran, and the thought is already
+            # printed - one short line instead of the arguments twice over.
+            if not result.ok:
+                self.write(f"  -> {call.name} refused: {result.error.message if result.error else ''}", style="red")
+            elif call.name == "next_step":
+                plan = arguments_in.get("plan") or []
+                tasks = f" ({len(plan)} task(s))" if plan else ""
+                self.write(f"  -> next phase: {arguments_in.get('next_phase')}{tasks}")
+            else:
+                answer = str(arguments_in.get("answer") or "")
+                key_values = arguments_in.get("key_values") or []
+                self.write(f"  -> final_answer: {len(answer):,} characters, {len(key_values)} key value(s)")
             return
         mark = " (parallel)" if parallel else ""
         status = "ok" if result.ok else f"ERROR {result.error.code if result.error else ''}"
@@ -1409,12 +1448,17 @@ class Verbose:
             preview = preview[:197] + "..."
         self.write(f"     {status} [{result.result_id}] {preview} ({ms:.0f} ms)", style=style)
 
-    def call(self, purpose: str, reply: "LlmReply", took_ms: float) -> None:
-        """At level 2, print what one LLM call cost and what it said."""
+    def call(self, purpose: str, reply: "LlmReply", took_ms: float, number: int | None = None) -> None:
+        """At level 2, print what one LLM call cost and what it said.
+
+        ``number`` is the call's place in ``usage.per_call``, so a line here
+        can be found in the debug list (a sub-agent counts its own calls).
+        """
         if self.level < 2:
             return
+        label = f"llm call {number} | {purpose}" if number else f"llm {purpose}"
         self.write(
-            f"  [llm {purpose}] prompt {reply.prompt_tokens} (cached {reply.cached_tokens})"
+            f"  [{label}] prompt {reply.prompt_tokens} (cached {reply.cached_tokens})"
             f" + completion {reply.completion_tokens}"
             f"{f' + reasoning {reply.reasoning_tokens}' if reply.reasoning_tokens else ''}"
             f" | {took_ms:.0f} ms | finish {reply.finish_reason}"
@@ -1431,7 +1475,7 @@ class Verbose:
             return
         tokens = usage.tokens
         self.write(
-            f"\nsteps {usage.iterations} | LLM calls {usage.llm_calls.total} | tool calls run in Python "
+            f"\nfinished: steps {usage.iterations} | LLM calls {usage.llm_calls.total} | tool calls run in Python "
             f"{usage.tool_calls.total} (failed {usage.tool_calls.failed}) | tokens prompt {tokens.prompt} + completion "
             f"{tokens.completion} = {tokens.total} (cached {tokens.cached_prompt}) | "
             f"{usage.timing_ms.get('total', 0):.0f} ms"

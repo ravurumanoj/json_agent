@@ -336,6 +336,15 @@ Some behaviours worth knowing:
   metric's own `where` counts only the records that meet a condition, and
   `compute` does arithmetic over the metric aliases per group — a return on
   cost (`pnl / cost * 100`), or the share of records in loss.
+- "The last N days" is worked out by Python: a filter
+  `{"field": "date", "op": "last_days", "value": 30}` takes the 30 days ending
+  today, or ending on the field's latest date when the data stops earlier (both
+  ends included), and the result's notes say which dates were used.
+- A long list in an answer is written by Python, not by the model: for more
+  than 20 records the model passes `final_answer.listing` (the `query_records`
+  results that hold the rows, and the fields to show) and puts `{{listing}}`
+  where the table goes. The rows come from the data as fetched - exact, at
+  once, up to `max_listing_rows`, with the total when there are more.
 - A field name sent right after a list — `["dto", "portfolioIds"]` when `dto`
   is a list — is read as `["dto", "*", "portfolioIds"]`, and the schema's
   `[*]` written into a path as `"*"`, with a note saying so. This is tried only
@@ -487,6 +496,7 @@ nonsense value fails at construction.
 | `timeout_seconds` | `300.0` | Wall clock for the whole run. Raise for big workbooks or multi-file work. |
 | `finish_reserve_seconds` | `None` | Seconds at the end of the run that only the final answer may use (default 20% of `timeout_seconds`, at least 20 and at most 60, never over half). Work stops before it, so a run cut short by time, the step limit or a failing LLM still ends with an answer the model wrote from what it found. |
 | `answer_style` | `"detailed"` | `"brief"` for a short summary, `"detailed"` for a fuller explanation. |
+| `max_listing_rows` | `100` | Most rows of a list Python writes into an answer (see below); with more, the answer says how many there are and how to narrow the request. |
 | `max_output_tokens` | `30000` | Longest reply the model may write, sent to clients whose API needs a limit (Anthropic). A detailed answer that lists many records needs the room; the model stops when it is done, so a high limit costs nothing. OpenAI-compatible clients get no limit (the model's own applies). An `AnthropicClientAdapter` you build yourself keeps its own `max_tokens`. Long answers take time to write - give the client a timeout of a few minutes (`Anthropic(..., timeout=300)`). |
 
 ### Context and compaction

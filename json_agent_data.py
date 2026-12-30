@@ -120,6 +120,13 @@ class JsonAgentConfig(BaseModel):
         "at least 20 and at most 60; never more than half of it.",
     )
     answer_style: Literal["brief", "detailed"] = Field("detailed", description="Length of the final answer: a short summary or a fuller explanation.")
+    max_listing_rows: int = Field(
+        100,
+        ge=1,
+        le=1000,
+        description="Most rows of a listing Python writes into an answer (final_answer.listing); "
+        "with more, the answer says how many there are and how to narrow the request.",
+    )
     max_output_tokens: int = Field(
         30_000,
         ge=256,
@@ -678,6 +685,9 @@ def _to_bool(value: Any) -> bool | None:
 COMPARISON_OPS = (
     "==", "!=", ">", ">=", "<", "<=", "in", "not_in", "contains", "not_contains",
     "starts_with", "ends_with", "between", "exists", "not_exists", "is_null", "not_null",
+    # "the last N days": turned into two plain date conditions by the tools
+    # before any row is compared (see resolve_relative_dates), never row by row.
+    "last_days",
 )
 
 
@@ -734,6 +744,14 @@ def _is_null(value: Any) -> bool:
 
 
 def compare_values(left: Any, op: str, right: Any = None, case_sensitive: bool = False) -> CompareOutcome:
+    if op == "last_days":
+        # Needs every row to know where the data ends, so it is resolved once
+        # per call; reaching here would mean a tool forgot to do that.
+        raise ToolFailure("invalid_argument", "'last_days' must be resolved before rows are compared")
+    return _compare_values(left, op, right, case_sensitive)
+
+
+def _compare_values(left: Any, op: str, right: Any = None, case_sensitive: bool = False) -> CompareOutcome:
     """Compare two values safely.
 
     Numbers are compared as numbers (text such as ``"5"`` is converted first),

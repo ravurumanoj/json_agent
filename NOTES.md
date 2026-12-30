@@ -919,3 +919,226 @@ Two follow-ups from it:
   model even called "29 days". A prompt rule does not make the model do date
   arithmetic: the reliable fix is a tool-side window (for example a `where`
   operator for "the last N days of this field"), not done yet.
+
+---
+
+## 18. Detailed answers by default (2026-12-30)
+
+**Asked:** the answers are accurate, but (1) a transaction history for a period
+came back as totals per portfolio, not the transactions; (2) a client or
+portfolio summary used two to four tools and skipped sections that hold data;
+(3) answers should be detailed by default, with analysis, describing what was
+fetched and nothing more; (4) a bigger output limit, about 30k tokens.
+
+**Reproduced first, on the old prompts** (live, Claude Sonnet 4.6):
+
+| Question | Old prompts |
+|---|---|
+| history of PF-01-01, Oct 2026 (5 txns) | listed all 5 |
+| all transactions, Oct 2026 (57) | listed all 57 |
+| CL-002 history, Q3 2026 (80) | **no rows at all**: summaries by type and by portfolio - issue 1 |
+| summary of client CL-002 | **6 sections** (profile, valuation, performance, risk, allocation) - no holdings, attribution, closed positions - issue 2 |
+| details of PF-02-01 | thorough already: 12 sections |
+
+The cause of issue 1 was B10's "about 10 rows is the limit" - the model followed
+it once a list was long; of issue 2, B2 rule 7 "fetch only what you need".
+
+**Prompt changes** (additions; nothing that worked was taken out):
+
+- B2 rule 7 (2.5): still "never a whole dataset", plus two kinds of question
+  that need more than a figure: a LIST to see (fetch the records with
+  `query_records`, page until all are in or the first 100, a total goes beside
+  the list, never instead of it) and a SUMMARY / details of a record (read every
+  section of it that holds facts, in one reply, before writing).
+- B3 (2.3): one line - the records themselves -> `query_records`, paged.
+- B5 detailed (3.2): explain without "briefly" - drivers, comparison with
+  targets / benchmarks / earlier periods where fetched, what stands out; a new
+  item 5 "show what was asked to be seen" (the rows, also when there are many;
+  a summary gives a part per section read); "describe clearly everything you
+  fetched that bears on the question, and nothing you did not fetch".
+- B10 (1.2): a ranking or breakdown keeps about 10 rows; a list asked for is
+  shown as rows, all up to 100 - with more, the first 100, the total count and
+  how to narrow; up to seven columns for a list of records.
+- `query_records` description: "USE for ... 'list / show / history of ...'".
+- System prompt 3,532 -> about 4,050 tokens; tool definitions unchanged.
+
+**Output limit.** `JsonAgentConfig.max_output_tokens` (default 30,000) sets the
+Anthropic adapter's `max_tokens` (it was 8,192) when the agent or the service
+builds the adapter from a raw client; an adapter you build keeps its own. The
+Anthropic SDK refuses `max_tokens` over about 21k on a non-streaming call made
+with its default timeout ("Streaming is required ..."); the adapter passes the
+client's own timeout, which skips that guard and changes nothing else.
+OpenAI-compatible clients get no limit, so the model's own applies. `test.py`'s
+client timeouts went from 120 s to 300 s: a long answer takes 1-3 minutes to
+write (a 7,500-token answer took 94 s).
+
+**Found by the live runs and fixed** (each has a test that fails without it):
+
+| Found | Fix |
+|---|---|
+| **A long final answer was cut to 400 characters** ("... (+11,402 chars)"), its key values turned into stubs. The answer was read from the copy of the `final_answer` result fitted for the LLM (`max_tool_result_tokens`); answers never went over it while replies were capped at 8,192 tokens | `_full_data`: `next_step` / `final_answer` are read from the stored full result |
+| a list with a cell missing in some rows (a contribution row without its gross-amount dash) put every value after it under the wrong column - in the old and the new prompts alike | `_table_problems` checks every pipe table of the answer; a broken one gets the one retry (note N10), with only `final_answer` allowed when nothing else was wrong |
+| "Trailing 12M TWR" was read as 12 million and failed the check, costing a re-write of a 6,000-token answer (~100 s) | a number of one or two digits with "M" and no currency in front is a period in months (`_PERIOD_RE`); "₹12M", "USD 6M", "65M" are still checked |
+| a key value written with the Unicode minus ("−6.72%") was read as +6.72 and failed against -6.715804 | `_UNICODE_MINUS_RE`: U+2212 / an en dash right before a digit is a minus; ids, dates and ranges ("PF-01-01", "1–29") are untouched |
+
+**Cost of detail.** A summary now reads ten sections instead of six: about
+2.5x the tokens and 1.7x the time (CL-002: 162 s, 198k tokens, against 95 s,
+139k). A figure the model works out in its head is still sent back once by the
+answer check; on a long answer that re-write is the biggest single cost.
+
+**Running out of time on a very long answer** (all transactions of Q3 2026, 240
+rows): the model wrote an 18,439-token answer in 207 s, it was sent back for a
+broken table, the history - now over the 50k budget because of that answer - was
+compacted first (three map calls of 90-120 s), and the run hit 600 s and gave raw
+tool results, throwing the written answer away. Three changes:
+
+- an answer sent back for a re-write is kept (`rejected_answer`): a run that ends
+  before the re-write delivers it, unverified, instead of raw results;
+- no forced compaction while a re-write is pending (`rewrite_pending`);
+- no re-write is asked for when it would not fit in the working time left
+  (judged by how long writing the answer took; `no_time_to_rewrite` warning).
+
+Run again: all 240 rows, verified, 446 s.
+
+**Final live round** (expected figures worked out from the file):
+
+| Question | Old prompts | Now |
+|---|---|---|
+| history of PF-01-01, Oct 2026 | 5 rows | 5 rows, every figure exact, 35 s |
+| CL-001 transactions, Oct 2026 (19) | 19 rows, one row short a cell | 19 rows, aligned, verified, 57 s |
+| all transactions, Oct 2026 (57) | 57 rows | 57 rows, net -3,06,249.42 exact |
+| CL-002 history, Q3 2026 (80) | **no rows**, summaries only | all 80 rows, verified, 208 s |
+| all transactions, Q3 2026 (240) | - | all 240 rows, verified, 446 s (asked for the first 100: the model listed every row) |
+| summary of client CL-002 | 6 sections, 95 s | 9-10 sections, verified, 162-184 s |
+| details of PF-02-01 | 12 sections | 12 sections |
+| allocation % / holdings in loss | exact | exact |
+
+**Tests:** 54/54 at this point.
+
+---
+
+## 19. The run log (2026-12-30)
+
+Checked on live runs printed the way `test.py` prints them (`verbose=2` and its
+DEBUG block): a single agent, a delegated run, and one cut by the clock.
+
+| Seen in the log | Now |
+|---|---|
+| each step's `[llm ...]` line printed above its `step N` header - it was written inside the LLM call, before the header - so it read as part of the step before | the loop prints the header first, then the call (`_call_llm(announce=False)`); calls outside the loop (final, compaction) print as they happen |
+| `[llm agent]` and `[llm text]` printed as `prompt ...` and the bare text: rich took the labels for style tags and dropped them; any `[...]` in data was at risk too | rich markup only for the two headers that use it (`Verbose.write(markup=)`, `Verbose.question` escapes the question) |
+| `next_step` printed its thought three times (thought line, arguments, result) and `final_answer` printed the whole answer as escaped JSON twice before `test.py` printed it again | one line each: `-> next phase: work (2 task(s))`, `-> final_answer: 2,338 characters, 4 key value(s)`; a refused one prints the reason |
+| sub-agents running in parallel printed `question:` and `step 1` again with nothing to tell them from the parent, and each printed its own summary line as if the run had ended | every sub-agent line starts with its task (`task-t1 | ...`); summaries read `finished: ...` |
+| LLM call lines had no number to find them by in the debug list | `[llm call 3 | agent]`; a sub-agent's calls in the list read `task-t1: agent #2` (its own call 2) |
+| `steps 4` over three listed steps: a step whose LLM call the clock cut was counted | `usage.iterations` counts steps that got a reply |
+| result ids skipped numbers (`R2, R4, R6`): decisions were numbered with the tool results | tool results `R1, R2, ...`, decisions `D1, D2, ...` |
+| `timing_ms={'llm': 38223.143699986394, ...}` | rounded to 0.1 ms |
+
+The DEBUG block of `test.py` itself was right: per-call list, phases, tool
+counts and the time sent to the LLM agreed with each other on every run. Its
+labels were made plainer earlier (`steps`, `python_tool_runs`, `llm_decisions`,
+`tools_requested`).
+
+**Tests:** four more (58/58), on captured output: the order of headers and
+calls, labels and brackets kept, decisions on one line, sub-agent prefixes and
+the call list, ids without gaps, a cut step not counted.
+
+---
+
+## 20. Dates and long lists worked out by Python (2026-12-30)
+
+Two things the prompts could not fix, because they asked the model to do what
+it does badly.
+
+### "The last N days": the `last_days` filter
+
+The model was told today's date and a rule to count both ends, and still
+answered "the last 30 days" of data ending 2026-10-29 with Oct 1 - 29 (29 days,
+57 transactions) instead of Sep 30 - Oct 29 (165): 108 quarter-end
+transactions sat on Sep 30.
+
+`{"field": "<date field>", "op": "last_days", "value": N}` in any `where` of
+`query_records`, `aggregate` (a metric's own `where` too) or `join_records`.
+`resolve_relative_dates` turns it, once per call, into `>= start` and
+`< the day after end`, so a timestamp on the last day counts:
+
+- the window ends today (`ToolBox.today`, the UTC date the question arrived,
+  the same day the model is told), or on the field's latest date when the data
+  stops earlier; both ends included;
+- a note says which dates were used, and that the data ends before today when
+  it does;
+- a field with no ISO dates, or a value that is not a whole number of days,
+  fails with what to do.
+
+It never reaches the per-row comparison (`compare_values` refuses it).
+B11 (1.2) now says to use it instead of counting dates.
+
+### Long lists: `final_answer.listing`
+
+A listing of 240 transactions took the model 205 s to write (18,439 tokens),
+and a re-write as long again; rows could come out a cell short. Cutting the
+table after the model wrote it would have saved nothing. Now, for more than 20
+records, the model passes
+
+    "listing": {"result_ids": ["R2", "R3", "R4"], "fields": ["date", "event_type", "cash_amount"], "headers": [...]}
+
+and writes `{{listing}}` where the table goes; `_render_listing` writes the rows
+from the stored `query_records` results (the full copies, not the ones fitted for
+the LLM):
+
+- pages of one query in `offset` order (parallel pages get their ids in the
+  order they finish), separate queries in the order given, repeated rows once;
+- the total: one query paged counts once, separate queries add up;
+- at most `max_listing_rows` (default 100) rows, then "Showing 100 of 240
+  records. Narrow the request - one client, one month or one type - to see the
+  rest."; the counts it writes count as sourced for the answer check;
+- cells: numbers with thousands separators, `—` for nothing, `|` escaped;
+- no `{{listing}}` in the text: the table goes at the end;
+- an id that is not a `query_records` result, or a field no row has: the one
+  retry, with note N11 saying which; with only that wrong, only `final_answer`
+  is allowed.
+
+The model still writes the summary and the analysis; up to 20 rows it writes
+the table itself, as before.
+
+**The prompt alone was not enough.** Live, with only the prompt and the
+argument, the model never passed `listing`: for 80 rows it wrote them all
+itself (as before), and for 240 it followed "do not write the rows" and sent
+summaries only - no rows at all. So the answer check now names the list: when
+the run fetched more than 20 records with `query_records` (pages of one query
+counted together) and the answer's tables hold fewer than 20 rows and it has no
+`listing`, the one retry carries note N12 - "You fetched 240 records (R3, R4;
+fields: date, event_type, ...), but the answer shows almost none of them. If the
+question asks to see these records, pass `listing` with those R ids ...; if the
+answer does not need them, send it again unchanged." (`_unshown_records`,
+warning `records_not_shown`). An answer that shows its rows, or a short list,
+is left alone.
+
+**Counting the records of a listing.** Live, the model listed three pages: one
+from the dataset and two from a saved copy, each with slightly different
+fields - and the note said "Showing 100 of 720" for 240 transactions. Now:
+
+- a record is known by its id fields (`transaction_id`, `clientId`, `id`) and
+  the listed fields, not by every field of its row (`_is_id_name`);
+- pages are grouped by the records they read - dataset, path and `where`
+  (`_record_source`) - so pages of one list count once whatever their offset or
+  fields; groups whose records overlap (a saved copy) count once, at the larger
+  total; groups over separate records (one query per portfolio) add up.
+
+**A re-write is steered to `listing` (note N13).** For 80 rows the model wrote
+the table itself; a figure it worked out in its head then cost a re-write, and
+it copied all 80 rows out again (83 s). When a re-write is asked for anyway and
+the answer writes more than 20 rows of a fetched list itself, the note says to
+pass `listing` instead - the re-write is then the summary alone. It adds no
+call: it only changes one that is happening.
+
+**Live, `last_days`:** "how many transactions in the last 30 days" - the model
+used the filter: 165 transactions, -2,01,734.88, 2026-09-30 to 2026-10-29, and
+said the data ends before today. Exactly the expected figures; the two runs
+before (prompt rule only) answered Oct 1 - 29, 57 transactions.
+
+**Model-facing text:** the `listing` argument, a sentence and an example in the
+`final_answer` description, `last_days` in the `where` operators, B2 rule 7
+(2.6), B10 (1.3), B11 (1.2), note N11. Tool definitions 5,021 -> 5,359 tokens
+against the start of the day.
+
+**Tests:** eleven more (65/65).

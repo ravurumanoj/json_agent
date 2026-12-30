@@ -43,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+from decimal import Decimal
 import random
 import re
 import threading
@@ -307,6 +308,38 @@ def _is_calendar(text: str, start: int, end: int, written: str) -> bool:
     )
 
 
+def _record_source(args: Mapping[str, Any]) -> str:
+    """Which records a query_records call reads: its dataset, path and filter.
+
+    Pages of one list differ in offset and limit, and the model sometimes
+    changes the fields it selects between pages - they still read the same
+    records, and count once.
+    """
+    return _fingerprint("query_records", {key: args.get(key) for key in ("dataset", "path", "where")})
+
+
+def _is_id_name(name: Any) -> bool:
+    """``transaction_id``, ``clientId``, ``id``: a field that names a record."""
+    text = str(name)
+    return text.lower() == "id" or text.lower().endswith("_id") or (len(text) > 2 and text.endswith("Id"))
+
+
+def _listing_cell(value: Any) -> str:
+    """One cell of a listing Python writes: numbers with thousands separators, — for nothing."""
+    if value is None or isinstance(value, float) and not math.isfinite(value):
+        return "—"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return format(Decimal(repr(value)), ",f")
+    if isinstance(value, int):
+        return str(value)
+    text = compact_json(value) if isinstance(value, (dict, list)) else str(value)
+    if len(text) > 120:
+        text = text[:117] + "..."
+    return text.replace("\n", " ").replace("|", "\\|").strip() or "—"
+
+
 _TABLE_SEPARATOR_RE = re.compile(r"\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?")
 
 
@@ -318,6 +351,21 @@ def _table_cells(line: str) -> list[str]:
     if cells and not cells[-1].strip():
         cells = cells[:-1]
     return cells
+
+
+def _table_row_count(text: str) -> int:
+    """How many data rows the pipe tables of the answer hold together."""
+    lines = text.splitlines()
+    count = 0
+    for index, line in enumerate(lines):
+        if index >= 2 and line.strip().startswith("|") and not _TABLE_SEPARATOR_RE.fullmatch(line.strip()):
+            # a data row: some line above it, up to the last non-row, is a separator
+            above = index - 1
+            while above >= 0 and lines[above].strip().startswith("|") and not _TABLE_SEPARATOR_RE.fullmatch(lines[above].strip()):
+                above -= 1
+            if above >= 0 and _TABLE_SEPARATOR_RE.fullmatch(lines[above].strip()):
+                count += 1
+    return count
 
 
 def _table_problems(text: str) -> list[str]:
@@ -501,6 +549,11 @@ class _RunState:
     finish_reason: str | None = None
     # How many sub-task results the history already carries.
     findings_sent: int = 0
+    # An answer sent back once for a re-write (a figure no tool returned, a
+    # broken table): kept, so a run that ends before the re-write still
+    # delivers what the model wrote instead of raw tool results.
+    rejected_answer: dict | None = None
+    rewrite_pending: bool = False
 
     def elapsed(self) -> float:
         return time.monotonic() - self.started
@@ -763,6 +816,7 @@ class JsonAgent:
         # system prompt, and the cached prompt prefix stays valid.
         now_text, now_version = prompts.now_block(now)
         system = self.system_prompt() + "\n\n" + now_text
+        self.box.today = now.date()  # "last_days" counts back from the same day the model is told
         state = _RunState(
             question=question,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": question}],
@@ -779,7 +833,7 @@ class JsonAgent:
         )
         state.usage.token_breakdown.method = f"estimated with {tokenizer_name()}"
         state.debug.phases.append(PhaseEntry(phase="analyse", chosen_by="start"))
-        self.verbose.write(f"[bold]question:[/bold] {question}" if self.verbose._console else f"question: {question}")
+        self.verbose.question(question)
         return state
 
     async def _loop(self, state: _RunState) -> None:
@@ -808,11 +862,18 @@ class JsonAgent:
             state.notes.clear()
 
             purpose = "consolidate" if state.phase == "consolidate" else "agent"
-            reply = await self._call_llm(state, payload, purpose=purpose, tool_choice=state.force_tool_choice)
+            reply = await self._call_llm(
+                state, payload, purpose=purpose, tool_choice=state.force_tool_choice, announce=False
+            )
             state.force_tool_choice = None
+            state.rewrite_pending = False
 
             thought = self._thought_of(reply)
+            # The step's header first, then the LLM call it made: printed inside
+            # the call, that line used to land under the previous step.
             self.verbose.turn(state.iteration, state.phase, thought)
+            entry = state.usage.per_call[-1]
+            self.verbose.call(purpose, reply, entry.ms, entry.n)
             step = StepEntry(iteration=state.iteration, phase=state.phase, llm_note=thought)
             state.debug.steps.append(step)
 
@@ -908,8 +969,12 @@ class JsonAgent:
         tool_choice: Any = None,
         tools: list[dict] | None = None,
         response_format: Any = None,
+        announce: bool = True,
     ) -> LlmReply:
         """Call the LLM once, with rate limiting and retries for temporary errors.
+
+        ``announce=False`` leaves printing the call to the caller (the loop
+        prints it under its step header).
 
         Permanent errors (auth, bad request, content filter, context length)
         stop the run at once; 429 / 5xx / timeouts are retried with backoff and
@@ -950,7 +1015,7 @@ class JsonAgent:
             took = (time.monotonic() - started) * 1000
             self.limiter.settle(reservation, reply.total_tokens or estimated)
             self.limiter.note_headers(reply.rate_limit)
-            self._count_call(state, reply, purpose, took, messages, tool_list)
+            self._count_call(state, reply, purpose, took, messages, tool_list, announce)
             return reply
 
     def _count_call(
@@ -961,6 +1026,7 @@ class JsonAgent:
         took_ms: float,
         messages: list[dict],
         tools: list[dict],
+        announce: bool = True,
     ) -> None:
         """Add one LLM call to the usage numbers."""
         usage = state.usage
@@ -986,7 +1052,8 @@ class JsonAgent:
         self._add_breakdown(state, messages, tools)
         if state.debug.phases:
             state.debug.phases[-1].llm_calls += 1
-        self.verbose.call(purpose, reply, took_ms)
+        if announce:
+            self.verbose.call(purpose, reply, took_ms, len(usage.per_call))
 
     def _add_breakdown(self, state: _RunState, messages: list[dict], tools: list[dict]) -> None:
         """Estimate where the prompt tokens of this call went.
@@ -1244,6 +1311,165 @@ class JsonAgent:
 
     FINAL_CHOICE = {"type": "function", "function": {"name": "final_answer"}}
 
+    _LISTING_MARK = "{{listing}}"
+    _LIST_MIN_ROWS = 20  # B10: up to this many rows the model writes the table itself
+
+    def _unshown_records(self, answer: Mapping[str, Any]) -> str | None:
+        """The biggest list the run fetched, when the answer shows almost none of it.
+
+        The prompt alone did not make the model pass `listing`: asked for all
+        240 transactions of a quarter, it fetched them and sent summaries only.
+        Returns "240 records (R3, R4 ...; fields ...)" to name in the note, or
+        ``None`` when the answer has a listing, the list was short, or its
+        tables already hold that many rows.
+        """
+        if answer.get("listing"):
+            return None
+        biggest = self._biggest_fetched_list()
+        if biggest is None:
+            return None
+        if _table_row_count(str(answer.get("answer") or "")) >= self._LIST_MIN_ROWS:
+            return None
+        return f"{biggest['rows']} records ({biggest['detail']})"
+
+    def _biggest_fetched_list(self) -> dict | None:
+        """The query_records list with the most rows fetched, if over the listing size."""
+        groups: dict[str, dict[str, Any]] = {}
+        for result_id, entry in self.box.evidence.items():
+            if entry["tool"] != "query_records" or not entry["result"].ok:
+                continue
+            rows = (entry["result"].data or {}).get("rows") or []
+            if not rows:
+                continue
+            args = entry["args"] if isinstance(entry["args"], Mapping) else {}
+            query = _record_source(args)
+            group = groups.setdefault(query, {"ids": [], "rows": 0, "fields": [str(name) for name in rows[0]]})
+            group["ids"].append(result_id)
+            group["rows"] += len(rows)
+        if not groups:
+            return None
+        biggest = max(groups.values(), key=lambda group: group["rows"])
+        if biggest["rows"] <= self._LIST_MIN_ROWS:
+            return None
+        biggest["detail"] = f"{', '.join(biggest['ids'][:10])}; fields: {', '.join(biggest['fields'][:14])}"
+        return biggest
+
+    def _render_listing(self, answer: Mapping[str, Any], state: _RunState | None = None) -> tuple[dict, list[str]]:
+        """Write ``final_answer.listing`` into the answer as a table.
+
+        A list of a few hundred records took the model three to four minutes
+        to copy out row by row (240 rows: 18,000 tokens, 205 s) and could come
+        out with a cell missing.  Python writes the rows from the stored
+        query_records results instead - at once, exactly, up to
+        ``max_listing_rows``, saying how many there are in all.
+
+        Returns the answer with the table in place of ``{{listing}}`` (or at
+        its end), and the problems that kept it from being built.
+        """
+        listing = answer.get("listing")
+        if not isinstance(listing, Mapping) or not listing.get("result_ids"):
+            return dict(answer), []
+        fields = [str(name) for name in listing.get("fields") or []]
+        headers = [str(name) for name in (listing.get("headers") or fields)]
+        problems: list[str] = []
+        if len(headers) != len(fields):
+            problems.append(f"'headers' has {len(headers)} titles for {len(fields)} fields")
+
+        # Pages of one query are put in offset order (parallel pages get their
+        # ids in the order they finish); separate queries keep the given order.
+        pages: list[tuple[int, int, ToolResult]] = []
+        queries: dict[str, int] = {}
+        totals: dict[str, int] = {}
+        for rid in listing["result_ids"]:
+            stored = self.box.evidence.get(str(rid).strip().upper())
+            if stored is None or stored["tool"] != "query_records" or not stored["result"].ok:
+                problems.append(f"{rid} is not a query_records result of this run")
+                continue
+            args = stored["args"] if isinstance(stored["args"], Mapping) else {}
+            query = _record_source(args)
+            order = queries.setdefault(query, len(queries))
+            result = stored["result"]
+            page_rows = (result.data or {}).get("rows") or []
+            totals[query] = max(totals.get(query, 0), result.page.total if result.page else len(page_rows))
+            pages.append((order, int(args.get("offset") or 0), result))
+
+        # A record is known by its id fields and the listed fields - not by
+        # every field of its row: the same transaction read by two queries
+        # that select different fields is still one record.
+        def identity(row: Mapping[str, Any]) -> str:
+            ids = {key: value for key, value in row.items() if _is_id_name(key)}
+            return compact_json([ids, [row.get(name) for name in fields]])
+
+        rows: list[dict] = []
+        seen: set[str] = set()
+        fetched: dict[str, set[str]] = {}
+        for order, _offset, result in sorted(pages, key=lambda page: (page[0], page[1])):
+            for row in (result.data or {}).get("rows") or []:
+                key = identity(row)
+                fetched.setdefault(str(order), set()).add(key)
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(row)
+        absent = [name for name in fields if rows and not any(name in row for row in rows)]
+        if absent:
+            problems.append(
+                f"field(s) {', '.join(absent)} are in none of the rows; the rows have: {', '.join(list(rows[0])[:20])}"
+            )
+        if problems:
+            return dict(answer), problems
+
+        # Queries whose rows overlap read the same records (a saved copy, the
+        # same filter with other fields): they count once, at the larger total.
+        # Queries over separate records (one per portfolio) add up.
+        by_order = {order: totals[query] for query, order in queries.items()}
+        clusters: list[tuple[set[str], int]] = []
+        for order, keys in fetched.items():
+            merged_keys, merged_total = set(keys), by_order.get(int(order), 0)
+            for other in [cluster for cluster in clusters if cluster[0] & merged_keys]:
+                clusters.remove(other)
+                merged_keys |= other[0]
+                merged_total = max(merged_total, other[1])
+            clusters.append((merged_keys, merged_total))
+        total = max(sum(cluster_total for _keys, cluster_total in clusters), len(rows))
+        shown = rows[: self.config.max_listing_rows]
+        if state is not None:
+            # The counts in the note below are Python's own, not figures the
+            # model made up: the answer check must not send them back.
+            state.sub_evidence |= {float(len(shown)), float(total)}
+        if shown:
+            lines = [
+                "| " + " | ".join(_listing_cell(title) for title in headers) + " |",
+                "| " + " | ".join("---" for _ in headers) + " |",
+            ]
+            lines += ["| " + " | ".join(_listing_cell(row.get(name)) for name in fields) + " |" for row in shown]
+            table = "\n".join(lines)
+        else:
+            table = "*No records matched.*"
+        if total > len(shown):
+            table += (
+                f"\n\n*Showing {len(shown)} of {total} records. Narrow the request - one client, one month "
+                "or one type - to see the rest.*"
+            )
+        text = str(answer.get("answer") or "")
+        if self._LISTING_MARK in text:
+            text = text.replace(self._LISTING_MARK, table, 1)
+        else:
+            text = text.rstrip() + "\n\n" + table
+        rendered = dict(answer)
+        rendered["answer"] = text
+        return rendered, []
+
+    def _full_data(self, result: ToolResult) -> Any:
+        """The data of a result whole, as the toolbox stored it.
+
+        What ``ToolBox.run`` returns is the copy fitted for the LLM, and a
+        long final answer - a listing of 80 transactions - is over that size:
+        its text came back cut to 400 characters, its key values as stubs.
+        The answer itself is read from the stored copy, never the fitted one.
+        """
+        stored = self.box.evidence.get(result.result_id or "")
+        return stored["result"].data if stored else result.data
+
     async def _advance(
         self,
         state: _RunState,
@@ -1260,10 +1486,10 @@ class JsonAgent:
             if not result.ok:
                 continue
             if call.name == "final_answer":
-                final_args = result.data
+                final_args = self._full_data(result)
             elif call.name == "next_step":
                 step_calls += 1
-                step_args = result.data
+                step_args = self._full_data(result)
 
         if step_calls > 1:
             state.debug.warnings.append({"code": "two_next_step_calls", "iteration": state.iteration})
@@ -1336,6 +1562,9 @@ class JsonAgent:
 
     async def _accept_answer(self, state: _RunState, answer: dict) -> bool:
         """Check the answer against the data, then end the run."""
+        answer, listing_problems = self._render_listing(answer, state)
+        if listing_problems:
+            state.debug.warnings.append({"code": "listing_failed", "problems": listing_problems})
         ok, problems, unsourced = self._verify(answer, state.sub_evidence)
         in_text = self._unsourced_in_text(answer, state)
         if in_text:
@@ -1348,15 +1577,43 @@ class JsonAgent:
         broken_tables = _table_problems(str(answer.get("answer") or ""))
         if broken_tables:
             state.debug.warnings.append({"code": "table_malformed", "problems": broken_tables})
-        if (not ok or broken_tables) and not state.evidence_retry:
+        layout = broken_tables + listing_problems
+        # A list was fetched for the answer but neither written nor passed as
+        # `listing`: the model dropped the rows (240 fetched, a summary sent).
+        unshown = self._unshown_records(answer)
+        if unshown:
+            state.debug.warnings.append({"code": "records_not_shown", "detail": unshown})
+            layout = layout + [f"records not shown: {unshown}"]
+        # A re-write takes about as long as writing the answer did; with less
+        # working time left than that, the answer is kept as it is.
+        took = state.usage.per_call[-1].ms / 1000 if state.usage.per_call else 0.0
+        rewrite_fits = state.elapsed() + 1.2 * took <= state.work_until
+        if (not ok or layout) and not state.evidence_retry and not rewrite_fits:
+            state.debug.warnings.append(
+                {"code": "no_time_to_rewrite", "answer_took_seconds": round(took, 1), "problems": problems + layout}
+            )
+            self.verbose.event("no time left to re-write the answer; it is kept as it is", "red")
+        if (not ok or layout) and not state.evidence_retry and rewrite_fits:
             state.evidence_retry = True
+            state.rejected_answer = answer
+            state.rewrite_pending = True
+            if listing_problems:
+                state.notes.append(prompts.note("N11", detail="; ".join(listing_problems)[:400]))
             if broken_tables:
                 state.notes.append(prompts.note("N10", detail="; ".join(broken_tables)[:400]))
-                if ok:
-                    # Only the layout is wrong: no data is needed to fix it.
-                    state.force_tool_choice = self.FINAL_CHOICE
-                    self.verbose.event(f"the answer has a broken table: {broken_tables[0]}", "red")
-                    return False
+            if unshown:
+                state.notes.append(prompts.note("N12", detail=unshown))
+            written = _table_row_count(str(answer.get("answer") or ""))
+            biggest = None if answer.get("listing") or written <= self._LIST_MIN_ROWS else self._biggest_fetched_list()
+            if biggest is not None:
+                # A re-write is happening anyway: copying 80 rows out again took
+                # 83 s; with `listing` the re-write is the summary alone.
+                state.notes.append(prompts.note("N13", rows=written, detail=biggest["detail"]))
+            if layout and ok:
+                # Only the layout is wrong: no data is needed to fix it.
+                state.force_tool_choice = self.FINAL_CHOICE
+                self.verbose.event(f"the answer's layout needs fixing: {layout[0]}", "red")
+                return False
             if unsourced:
                 state.notes.append(prompts.note("N6", value=", ".join(dict.fromkeys(unsourced))[:200]))
             paths = [problem for problem in problems if problem.startswith("evidence path")]
@@ -1695,7 +1952,11 @@ class JsonAgent:
             return
 
         context = self._context_tokens(state)
-        if context >= self.config.context_budget_tokens:
+        # Not while the model is about to re-write its answer: the long answer
+        # itself is what filled the context, the re-write needs the results as
+        # they are, and map-reduce over them took minutes (three calls of
+        # 90-120 s on a 240-row listing) - long enough to run out of time.
+        if context >= self.config.context_budget_tokens and not state.rewrite_pending:
             self._record_override(state, "compact", f"context reached {context} tokens")
             await self._compact(state, [])
             return
@@ -1757,8 +2018,8 @@ class JsonAgent:
             if call.name == "final_answer":
                 result = self.box.run("final_answer", call.arguments)
                 if result.ok:
-                    state.final_answer = result.data
-                    ok, _problems, _unsourced = self._verify(result.data, state.sub_evidence)
+                    state.final_answer, _ = self._render_listing(self._full_data(result), state)
+                    ok, _problems, _unsourced = self._verify(state.final_answer, state.sub_evidence)
                     state.verified = ok
                     state.finished = True
                     return
@@ -1778,6 +2039,16 @@ class JsonAgent:
         arrive in time, the answer is built from the stored results instead.
         Never runs past ``timeout_seconds``.
         """
+        if state.rejected_answer is not None:
+            # The model already wrote a whole answer and was asked to fix one
+            # detail of it; a rushed answer now would be worse than that one.
+            state.final_answer = state.rejected_answer
+            state.verified = False
+            state.status = "partial"
+            state.finished = True
+            state.debug.answer_format = "answer_kept_before_rewrite"
+            self.verbose.event(f"{reason}; the answer written before the re-write is kept", "red")
+            return
         self._close_open_tool_calls(state)
         self._report_finished_tasks(state)
         remaining = self.config.timeout_seconds - state.elapsed()
@@ -2257,7 +2528,7 @@ class JsonAgent:
         usage.tool_calls.control += other.tool_calls.control
         for entry in other.per_call:
             usage.per_call.append(
-                entry.model_copy(update={"n": len(usage.per_call) + 1, "purpose": f"{label}: {entry.purpose}"})
+                entry.model_copy(update={"n": len(usage.per_call) + 1, "purpose": f"{label}: {entry.purpose} #{entry.n}"})
             )
         if state.debug.phases:
             state.debug.phases[-1].llm_calls += other.llm_calls.total
@@ -2311,6 +2582,10 @@ class JsonAgent:
 
         usage = state.usage
         usage.timing_ms["total"] = state.elapsed() * 1000
+        usage.timing_ms = {key: round(value, 1) for key, value in usage.timing_ms.items()}
+        # Steps that got a reply. A step cut off by the time limit before its
+        # LLM call answered had been counted, so "steps 4" sat over 3 steps.
+        usage.iterations = len(state.debug.steps)
         usage.rate_limit_waits = self.limiter.waits
         usage.rate_limit_wait_seconds = round(self.limiter.wait_seconds, 2)
         if self.config.price_per_1k_prompt_tokens is not None:

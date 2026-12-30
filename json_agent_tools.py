@@ -33,7 +33,7 @@ import re
 import threading
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Mapping, Sequence
 
@@ -308,6 +308,67 @@ def parse_where(where: Any) -> WhereGroup | Condition | None:
         ) from exc
 
 
+def resolve_relative_dates(
+    where: WhereGroup | Condition | None, rows: Sequence[Row], today: date | None, notes: list[str]
+) -> WhereGroup | Condition | None:
+    """Turn every ``last_days`` condition into two plain date conditions.
+
+    "The last 30 days" is the 30 days ending today - or, when the data stops
+    earlier, the 30 days ending on the latest date in that field - both ends
+    included.  Python works the dates out: the model counted them wrong
+    (Oct 1 - 29 for "the last 30 days" of data ending Oct 29).  A note says
+    which dates were used, so the answer can state them.
+    """
+    if where is None:
+        return None
+    if isinstance(where, Condition):
+        return _last_days(where, rows, today, notes) if where.op == "last_days" else where
+    group: dict[str, Any] = {}
+    if where.all_ is not None:
+        group["all"] = [resolve_relative_dates(item, rows, today, notes) for item in where.all_]
+    if where.any_ is not None:
+        group["any"] = [resolve_relative_dates(item, rows, today, notes) for item in where.any_]
+    return WhereGroup.model_validate(group) if group else where
+
+
+def _last_days(condition: Condition, rows: Sequence[Row], today: date | None, notes: list[str]) -> WhereGroup:
+    label = field_label(condition.field)
+    try:
+        days = int(condition.value)
+    except (TypeError, ValueError):
+        days = 0
+    if days < 1:
+        raise ToolFailure(
+            "invalid_argument",
+            f"'last_days' needs a whole number of days, not {condition.value!r}",
+            hint='e.g. {"field": "<date field>", "op": "last_days", "value": 30}',
+        )
+    found = [parse_date(row.value(condition.field)) for row in rows]
+    dates = [value for value in found if value is not None]
+    if not dates:
+        raise ToolFailure(
+            "not_a_date",
+            f"{label!r} holds no ISO dates (YYYY-MM-DD) to count {days} days back from",
+            hint="check the field name and its values with get_schema",
+        )
+    latest = max(dates).date()
+    end = min(today, latest) if today else latest
+    start = end - timedelta(days=days - 1)
+    note = f"the last {days} days of {label!r} are {start} to {end}, both included"
+    if today and latest < today:
+        note += f" - the data ends on {latest}, before today ({today}), so the {days} days ending on {latest} were used"
+    if note not in notes:
+        notes.append(note)
+    return WhereGroup.model_validate(
+        {
+            "all": [
+                {"field": condition.field, "op": ">=", "value": start.isoformat()},
+                {"field": condition.field, "op": "<", "value": (end + timedelta(days=1)).isoformat()},
+            ]
+        }
+    )
+
+
 class FilterReport:
     """Counts and skipped values collected while filtering.
 
@@ -572,7 +633,8 @@ class QueryRecordsArgs(BaseModel):
         None,
         description='Filter: {"all": [{"field": "<field>", "op": "<op>", "value": "<value>"}]} for every '
         'condition, {"any": [...]} for at least one. Groups can be nested. '
-        "Operators: == != > >= < <= in not_in contains not_contains starts_with ends_with between exists not_exists is_null not_null.",
+        "Operators: == != > >= < <= in not_in contains not_contains starts_with ends_with between exists not_exists is_null not_null, "
+        'and last_days ({"field": "<date field>", "op": "last_days", "value": 30}: the last 30 days, worked out for you).',
     )
     compute: dict[str, str] | None = Field(
         None,
@@ -709,6 +771,16 @@ class Unavailable(BaseModel):
     reason: str
 
 
+class Listing(BaseModel):
+    """Rows of a list for Python to write into the answer as a table."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    result_ids: list[str] = Field(..., min_length=1, description="The query_records results (R ids) that hold the rows, in order - every page of the list.")
+    fields: list[str] = Field(..., min_length=1, description="The fields to show, in column order.")
+    headers: list[str] | None = Field(None, description="Column titles, one per field. The field names when left out.")
+
+
 class FinalAnswerArgs(BaseModel):
     """Arguments of ``final_answer``: the structured end of the run."""
 
@@ -720,6 +792,11 @@ class FinalAnswerArgs(BaseModel):
     evidence: list[EvidenceRef] | None = Field(None, description="Dataset and path of each value you used.")
     assumptions: list[str] | None = Field(None, description="Anything you had to assume.")
     unavailable: list[Unavailable] | None = Field(None, description="What could not be answered, and why.")
+    listing: Listing | None = Field(
+        None,
+        description="A list of more than 20 records: Python writes these rows as a table where the answer says "
+        "{{listing}} - up to the row limit, with the total - so you do not write them yourself.",
+    )
 
     @field_validator("assumptions", mode="before")
     @classmethod
@@ -1028,6 +1105,10 @@ class ToolBox:
         self.store = DataStore(datasets, self.config)
         self.evidence: dict[str, dict] = {}
         self._results = 0
+        self._decisions = 0
+        # Today (UTC) as the agent tells the model; set at the start of a run.
+        # Used by the "last_days" filter.  None: the end of the data is used.
+        self.today: date | None = None
         # Mixed-unit calls already refused once, so the second try goes through.
         self._unit_blocked: set[str] = set()
         # Tool calls of one reply run in parallel threads, so handing
@@ -1152,10 +1233,20 @@ class ToolBox:
     # -- storing results ---------------------------------------------------
 
     def _store(self, name: str, raw_args: Any, result: ToolResult) -> ToolResult:
-        """Give the result an id, keep the full copy, and return what the LLM gets."""
+        """Give the result an id, keep the full copy, and return what the LLM gets.
+
+        Tool results are R1, R2, ...; the model's decisions (``next_step``,
+        ``final_answer``) are D1, D2, ... - numbered with the results, they
+        left gaps in the R ids of the data a log or a citation points to.
+        """
+        spec = TOOL_BY_NAME.get(name)
         with self._lock:
-            self._results += 1
-            result.result_id = f"R{self._results}"
+            if spec is not None and spec.control:
+                self._decisions += 1
+                result.result_id = f"D{self._decisions}"
+            else:
+                self._results += 1
+                result.result_id = f"R{self._results}"
             self.evidence[result.result_id] = {"tool": name, "args": raw_args, "result": result}
         return self._fit(result)
 
@@ -1620,7 +1711,7 @@ class ToolBox:
         path_notes: list[str] = []
         rows = collect_rows(dataset, args.path, path_notes)
         report = FilterReport()
-        where = parse_where(args.where)
+        where = resolve_relative_dates(parse_where(args.where), rows, self.today, path_notes)
 
         matched = [row for row in rows if row_matches(row, where, report)]
         apply_compute(matched, args.compute, report)
@@ -1724,7 +1815,7 @@ class ToolBox:
         path_notes: list[str] = []
         rows = collect_rows(dataset, args.path, path_notes)
         report = FilterReport()
-        where = parse_where(args.where)
+        where = resolve_relative_dates(parse_where(args.where), rows, self.today, path_notes)
         matched = [row for row in rows if row_matches(row, where, report)]
 
         groups: dict[tuple, list[Row]] = {}
@@ -1754,7 +1845,9 @@ class ToolBox:
 
         # A metric's own filter is checked once, before any group runs, so a
         # malformed one fails the call instead of every group in turn.
-        metric_wheres = [parse_where(metric.where) for metric in args.metrics]
+        metric_wheres = [
+            resolve_relative_dates(parse_where(metric.where), rows, self.today, path_notes) for metric in args.metrics
+        ]
         used = missing_values = invalid_values = 0
         numeric_rows_seen = 0  # rows that reached a numeric metric, after its own filter
         results: list[dict] = []
@@ -1947,7 +2040,7 @@ class ToolBox:
             )
 
         report = FilterReport()
-        where = parse_where(args.where)
+        where = resolve_relative_dates(parse_where(args.where), joined, self.today, path_notes)
         filtered = [row for row in joined if row_matches(row, where, report)]
         apply_compute(filtered, args.compute, report)
         ordered = sort_rows(filtered, args.sort)

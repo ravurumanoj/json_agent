@@ -73,7 +73,7 @@ __all__ = [
     "PROMPT_VERSION",
 ]
 
-PROMPT_VERSION = "2.7"
+PROMPT_VERSION = "3.0"
 """Version of this whole file.  Bump it when the wording changes in a way worth comparing.
 
 The versions are reported in ``result.debug.prompt_versions``, and the question
@@ -204,8 +204,12 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "unavailable. "
         "'answer' is the only part the user reads: write it in Markdown, following the answer "
         "style and the formatting rules, with a table where those say one fits. "
+        "For a list of more than 20 records, pass `listing` and write {{listing}} where its table goes, "
+        "instead of writing the rows. "
         'SHAPE: {"answer": "<the answer in Markdown>", "key_values": [{"label": "<label>", '
-        '"value": "<value>"}], "evidence": [{"dataset": "<name>", "path": ["<key>"]}]}'
+        '"value": "<value>"}], "evidence": [{"dataset": "<name>", "path": ["<key>"]}]}. '
+        'Listing: {"answer": "<summary>\\n\\n{{listing}}\\n\\n<analysis>", "listing": {"result_ids": ["<R id>", "<R id>"], '
+        '"fields": ["<field>", "<field>"]}}'
     ),
     "next_step": (
         "Report your one-line reasoning and what should happen next. Call it in EVERY reply, "
@@ -256,7 +260,7 @@ see what tools return.
 
 B2_WORKFLOW = Prompt(
     "B2",
-    "2.4",
+    "2.6",
     """## How to work
 1. Decide what the question asks for: which records, which fields, which filter,
    which calculation, and the form of the answer (a number, a list, a ranking, a
@@ -332,8 +336,9 @@ B2_WORKFLOW = Prompt(
      the holdings of a portfolio, the records that meet a condition: fetch the
      records themselves with `query_records` - `select` the fields a reader needs
      (date, type, name or id, quantity, price, amount, and the parent ids), `sort` by
-     date - and page with `offset` until you have them all, up to 100. A total or a
-     count per group goes beside the list, never in place of it.
+     date - and page with `offset` until you have them all; `final_answer`'s
+     `listing` turns those pages into the table. A total or a count per group goes
+     beside the list, never in place of it.
    - A SUMMARY, an overview or the details of a client, portfolio or other record:
      look at every section that record has in the schema and fetch each one that
      holds facts about it - in one reply, so they run together - before you write.
@@ -401,7 +406,7 @@ a sentence would not carry, and keep it to 5 rows.""",
     ),
     "detailed": Prompt(
         "B5",
-        "3.1",
+        "3.2",
         """## Answer style
 Write for someone who knows the business but has never seen this data. Lead with
 the short version, then give the detail: a reader who stops after the first two
@@ -425,7 +430,8 @@ question needs.
    what it is, and what it means.
 5. SHOW WHAT WAS ASKED TO BE SEEN. When the question asks for a list, a history or
    the details of something, the records themselves are the answer: show them, one
-   row per record with the fields that matter, then the totals and what they mean.
+   row per record with the fields that matter - also when there are many (see
+   Formatting for how many) - then the totals and what they mean.
    A summary of a client or a portfolio gives a short part for each section you
    read - profile, valuation, performance, risk, allocation, holdings, activity,
    alerts - each with its own figures.
@@ -451,7 +457,7 @@ with the walk-through around them.""",
 }
 B10_FORMAT = Prompt(
     "B10",
-    "1.1",
+    "1.3",
     r"""## Formatting
 `answer` is shown to the user as rendered Markdown, so write Markdown, and keep to
 the part of it that renders:
@@ -485,9 +491,13 @@ with every field the schema happens to have.
 - A ranking or a breakdown: about 10 rows. When there are more, show the top ones
   and say in the text how many there are altogether.
 - A list the question asks to see - a transaction history, a statement, holdings,
-  the records that matched - is shown whole, one row per record, in date order for a
-  history, up to 100 rows. With more, show 100 and say how many there are in total
-  and how to narrow the request.
+  the records that matched - is shown as rows, one per record, in date order for a
+  history. Up to 20 rows, write the table yourself. With more, do not write the
+  rows: pass `listing` in `final_answer` - the R ids of the query_records results
+  that hold them (every page) and the fields to show - and put `{{listing}}` in the
+  answer where the table goes. Python writes the rows, up to its limit, and says how
+  many there are in total. Totals and summaries go with the rows, never instead of
+  them; write those yourself.
 
 **For a comparison**, the things compared are the rows and the measures are the
 columns. With exactly two, a column each plus a `Difference` or `Change (%)` column
@@ -574,15 +584,15 @@ values plainly - no tables, no formatting, no closing summary.""",
 
 B11_NOW = Prompt(
     "B11",
-    "1.1",
+    "1.2",
     """## Current date and time
 $now. Work out anything the question says relative to now - today, this week or
-month, the last 30 days, year to date, an age or a tenure - from this date, and
-write the exact dates you used. Count both ends: N days ending on a date start
-N-1 days before it, so the last 30 days are $last30 and the 30 days ending on
-any other date start 29 days before that date. The data may stop earlier: when
-the period asked for is not in it, say up to which date the data goes and
-answer for the same length of period ending on that date.""",
+month, year to date, an age or a tenure - from this date, and write the exact
+dates you used. For "the last N days" do not count dates yourself: filter with
+{"field": "<date field>", "op": "last_days", "value": N}. It takes the N days
+ending today ($last30 for 30), or ending on the field's latest date when the data
+stops earlier, and its note says which dates it used - write those in the answer,
+and say so when the data ends before today.""",
     ["now", "last30"],
 )
 
@@ -831,6 +841,14 @@ NOTES: dict[str, str] = {
     "N7": "Remember to call `next_step` with `thought` and `next_phase` in every reply.",
     "N8": "$detail",
     "N9": "Put your answer into `final_answer`, with the evidence paths and the calculations you used.",
+    "N11": "The `listing` of your answer could not be built: $detail. Give the R ids of query_records "
+    "results and fields that are in their rows, then send `final_answer` again; nothing else needs to change.",
+    "N12": "You fetched $detail, but the answer shows almost none of them. If the question asks to see "
+    "these records, pass `listing` with those R ids and the fields to show, and put {{listing}} where the table "
+    "goes - Python writes the rows, so do not write them yourself. If the answer does not need them, send it "
+    "again unchanged.",
+    "N13": "Your answer writes $rows rows of a list itself. In the re-write, do not copy them out again: pass "
+    "`listing` with $detail and put {{listing}} where the table goes - Python writes the rows.",
     "N10": "A table in your answer is broken: $detail. Every row needs exactly as many cells as its "
     "header, with — for an empty cell, or the values land under the wrong columns. Send `final_answer` "
     "again with the tables fixed; nothing else needs to change.",
