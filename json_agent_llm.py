@@ -127,7 +127,13 @@ class ToolUsage(BaseModel):
 
 
 class ToolCallCounts(BaseModel):
-    """Tool call totals of the whole run."""
+    """Calls of the data tools - the ones Python runs - over the whole run.
+
+    No LLM is involved in running them, so they never count as LLM calls and
+    use no tokens.  ``next_step`` / ``final_answer`` are the model's own
+    decisions written as tool calls: nothing runs for them, so they are
+    counted apart, in ``control``.
+    """
 
     total: int = 0
     succeeded: int = 0
@@ -135,6 +141,7 @@ class ToolCallCounts(BaseModel):
     blocked_repeats: int = 0
     duplicates: int = 0
     rejected_by_phase: int = 0
+    control: int = 0
     by_tool: dict[str, ToolUsage] = Field(default_factory=dict)
 
 
@@ -165,7 +172,12 @@ class ContextInfo(BaseModel):
 
 
 class PerCall(BaseModel):
-    """One LLM call: what it was for, its size and how long it took."""
+    """One LLM call: what it was for, its size and how long it took.
+
+    ``tool_calls`` is how many tool calls the model asked for in that reply;
+    they run afterwards, in Python, and are not LLM calls.  A sub-agent's
+    calls are listed too, with ``purpose`` "task-<id>: <purpose>".
+    """
 
     n: int
     purpose: str
@@ -240,6 +252,7 @@ class DebugInfo(BaseModel):
     datasets: list[dict] = Field(default_factory=list)
     plan: list[dict] | None = None
     tasks: list[dict] | None = None
+    now_utc: str | None = None  # the date and time every LLM call of the run was told
 
 
 
@@ -632,15 +645,16 @@ class AnthropicClientAdapter(LlmAdapter):
     The messages and tools are converted with :func:`to_anthropic` and the
     reply is read back with :func:`from_anthropic`, so the SDK is never
     imported; the caller's client, auth, base URL and headers are used as
-    they are.  The API requires ``max_tokens``; to change it, pass an adapter
-    of your own instead of the client::
+    they are.  The API requires ``max_tokens``: the agent and the service set it
+    from ``JsonAgentConfig.max_output_tokens``; an adapter you build yourself
+    keeps its own::
 
         llm = AnthropicClientAdapter(client, "claude-sonnet-4-6", max_tokens=16000)
     """
 
     kind = "anthropic_client"
 
-    def __init__(self, client: Any, model: str | None, max_tokens: int = 8192):
+    def __init__(self, client: Any, model: str | None, max_tokens: int = 30_000):
         if not model:
             raise ValueError(
                 "an Anthropic client needs the model name, e.g. "
@@ -657,6 +671,12 @@ class AnthropicClientAdapter(LlmAdapter):
         payload = to_anthropic(messages, tools, tool_choice)
         payload["model"] = self.model_name
         payload["max_tokens"] = self.max_tokens
+        if hasattr(self.client, "_calculate_nonstreaming_timeout") and getattr(self.client, "timeout", None) is not None:
+            # The Anthropic SDK refuses a non-streaming call whose max_tokens
+            # might take over 10 minutes (about 21k tokens and up) unless a
+            # timeout is given - even though the model stops when it is done.
+            # Passing the client's own timeout changes nothing else.
+            payload["timeout"] = self.client.timeout
         return payload
 
     def complete(
@@ -930,7 +950,7 @@ See the "Bringing your own LLM" section of the README."""
 _TEXT_METHODS = ("invoke", "predict", "complete", "generate")
 
 
-def detect_adapter(llm: Any, model: str | None = None) -> LlmAdapter:
+def detect_adapter(llm: Any, model: str | None = None, max_output_tokens: int | None = None) -> LlmAdapter:
     """Work out what kind of LLM object was passed in.
 
     The order is an adapter the caller built, their own function, a LangChain
@@ -952,6 +972,8 @@ def detect_adapter(llm: Any, model: str | None = None) -> LlmAdapter:
     if chat is not None and hasattr(getattr(chat, "completions", None), "create"):
         return OpenAIClientAdapter(llm, model)
     if callable(getattr(getattr(llm, "messages", None), "create", None)):
+        if max_output_tokens:
+            return AnthropicClientAdapter(llm, model, max_tokens=max_output_tokens)
         return AnthropicClientAdapter(llm, model)
     # A text-only model is recognised, not guessed: it is either callable with
     # one argument or has a method that takes a prompt.
@@ -1409,8 +1431,8 @@ class Verbose:
             return
         tokens = usage.tokens
         self.write(
-            f"\nLLM calls {usage.llm_calls.total} | tool calls {usage.tool_calls.total} "
-            f"(failed {usage.tool_calls.failed}) | tokens prompt {tokens.prompt} + completion "
+            f"\nsteps {usage.iterations} | LLM calls {usage.llm_calls.total} | tool calls run in Python "
+            f"{usage.tool_calls.total} (failed {usage.tool_calls.failed}) | tokens prompt {tokens.prompt} + completion "
             f"{tokens.completion} = {tokens.total} (cached {tokens.cached_prompt}) | "
             f"{usage.timing_ms.get('total', 0):.0f} ms"
         )

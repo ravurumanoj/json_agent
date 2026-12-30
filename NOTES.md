@@ -697,3 +697,225 @@ widened to sold positions spent 75 s of its 300 s waiting on that limiter
 (16 calls, 402k tokens, every call resending the conversation) and ended
 `partial`. Set `requests_per_minute` / `tokens_per_minute` from the Claude
 deployment's own quota, and give heavy questions a longer `timeout_seconds`.
+
+---
+
+## 15. Lists without a `"*"`, and percentages in `aggregate` (2026-12-30)
+
+### A field name right after a list
+
+**Seen:** `get_values` with `["dto", "portfolioIds"]` failed with "dto is a list,
+so the next path element must be a number", regularly. The model fixed it on the
+next turn, but every time that cost a turn.
+
+**Root cause:** API responses often wrap their records in a list of one
+(`"dto": [{...}]`). The schema shows `dto: list[1] of object` and its children as
+`dto[*].portfolioIds`, and the model reads the list of one as a plain object and
+drops the `[*]` (or copies `"[*]"` itself into the path).
+
+**Fix:** `resolve_path` reads such an element the way it was meant -
+`["dto", "*", "portfolioIds"]`, and `"[*]"` / `"{*}"` as `"*"` (as `get_schema`
+already did) - and says so in `notes`. `_forgiving_step` runs **only when every
+branch of the step has already failed**, so a path that resolves today
+resolves exactly as before. A key no item has, or an index past the end, fails
+with the same message as before. The note goes back from `get_values`,
+`query_records`, `aggregate` and `join_records`. `search` (`under_path`) and the
+answer check (`_verify` evidence paths) accept such a path silently: it names
+data that exists.
+
+**Checked:** 192 tool calls on the 1.76 MB portfolio file, run through the
+previous commit and this one: 154 of 156 ordinary calls identical byte for byte
+(the other 2 differ only in the reworded note below); all 36 calls with a
+missing `"*"` failed before and succeed now, and each returns exactly the values
+of the same path with the `"*"` written in.
+
+### Percentages
+
+**Seen:** there was no way to get a share of a total. B10 asks for a
+`<share> (%)` column in a breakdown, and B2 rule 4 for a rate from group totals,
+so a breakdown of N groups took `aggregate`, then a total, then N `calculate`
+calls - 2-3 extra LLM turns. With `limit` the model could not even work out a
+share, because it never saw the groups left out.
+
+**Decision:** no separate tool. Shares and ratios need the group totals, and
+`aggregate` already has them: a percentage tool would always run after it, so
+it would add a turn every time, plus one more tool definition for the model to
+choose between. `calculate` stays for one-off arithmetic on figures already in
+hand (a change between two periods); `query_records.compute` for a rate per
+record.
+
+**What `aggregate` gained** (all optional; a call without them returns exactly
+what it did):
+
+| Argument | Gives | Where |
+|---|---|---|
+| `percent_of_total` on a `count` / `sum` metric, with `group_by` | `<alias>_pct` per group, 2 decimals half up, of the total over **every** group (before sort / limit / offset), and `totals: {alias: whole}` | `_add_shares` |
+| `percent_of_total` on `value_counts` | `pct` on each value, of all values counted | `_add_shares` |
+| `where` on a metric | that metric over only the records that pass it; default alias ends in `_where`, so a filtered count never overwrites the group's `count` | `tool_aggregate`, `_metric_alias` |
+| `compute` | arithmetic over the metric aliases per group (or over the single result), before sorting, so it can be sorted on | `_compute_over_metrics` |
+
+Notes instead of failures: `percent_of_total` without `group_by` (a single
+result is 100% of itself - the note points to a metric `where` + `compute`), on
+an op whose groups do not add up (avg, min, ...), a total of 0, and groups of
+both signs (a share can then be below 0% or above 100%). A `compute` that
+divides by zero, or meets a metric with no value, gives `None` for that group
+and an entry in `issues`; a name that is not in the result fails the call with
+the names that are. A metric `where` that no record passes is an empty result
+(`None`), not "no usable numbers".
+
+The shares and computed values are counted as worked out by the answer check,
+like every aggregate figure; the citation note says "as % of total",
+"(filtered)" and the `compute` expressions.
+
+**Model-facing text:** the `aggregate` description (a percentages sentence and
+a second SHAPE), the three new arguments, the `calculate` description (a share
+per group comes from `aggregate`), B2 rule 4 (one sentence), B3 (one bullet),
+and the "one group per record" note, which said "derive one with `compute`"
+and now says `query_records` `compute` and `save_as`, since `aggregate` now has
+a `compute` of its own that cannot make a group field. About 500 more tokens
+in the fixed part of every request (tool definitions 4,611 -> 5,021, system
+prompt 3,045 -> 3,134), which prompt caching serves after the first call.
+
+**Prompt versions.** `PROMPT_VERSION` 2.4; B2 2.3, B3 2.2.
+
+**Tests:** five more in `tests/test_json_agent_fixes.py` (39/39 pass).
+`tests/question_set.py` - the live check of prompt wording - is not in this
+copy of the module, so the new wording has not yet been measured on a live
+model: run `test.py` with a share question ("allocation by asset class in %",
+"return % per client") and a dataset that wraps its records in a list.
+
+---
+
+## 16. The current time, and what counts as an LLM call (2026-12-30)
+
+### The time the question was received
+
+Every LLM call is now told the UTC date and time, so "this month", "the last
+30 days" or "year to date" can be read against today instead of being guessed.
+
+- **One time per question**, taken the moment it is received: on the first
+  line of `ask()` / `aask()`, before files are loaded and the schema is built;
+  on arrival in `run()` / `arun()` when the agent is used directly, which also
+  take `now=`.
+- **The same time for every call** of that question: the main loop, the forced
+  final answer, compaction (a one-line system message - it had none) and every
+  sub-agent, which the parent hands its own time.
+- **Block B11** (version 1.0) at the very end of the system prompt, about 105
+  tokens. It is not in `build_system_prompt`, whose text is unchanged, but is
+  added per run in `_start`. Being last and fixed for the run, it leaves the
+  cached prefix in front of it intact. It also says what to do when the period
+  asked for is past the end of the data: say where the data stops and answer for
+  the latest period it has.
+- `debug.now_utc` records the time that was sent.
+
+### LLM calls, tokens and tool calls
+
+A check with a scripted LLM that counts its own calls showed `llm_calls` and the
+token totals were already exact: only `_call_llm` counts, and only after a reply,
+so no tool run was ever counted as an LLM call or given tokens. (The sync
+fallbacks in the adapters are one provider call each.) What did not add up:
+
+| Was | Now |
+|---|---|
+| `tool_calls.total` / `by_tool` counted `next_step` and `final_answer` - the model's own decisions, which nothing runs for: 8 "tool calls" for 5 tools run, 8 for 2 in a delegated run | only tools Python ran (or refused, or served from the cache of an identical call); the decisions are in `tool_calls.control` |
+| a delegated run's `per_call` listed only the parent's calls (2 lines against a total of 6) | sub-agent calls are listed, as `task-<id>: <purpose>`, numbered on; `per_call` always has `llm_calls.total` entries |
+| the `delegate` phase showed 0 LLM calls while its sub-agents made 4 | counted in that phase, so the phases add up to the total |
+| the verbose summary said "tool calls" | `steps N \| LLM calls N \| tool calls run in Python N` |
+
+Nothing in the run logic read the control calls from `tool_calls` (the plain-
+text check reads `succeeded` only on step 1, before any tool has run).
+
+**Claude and caching.** The Claude adapter sends no `cache_control`, so Claude
+caches nothing and `tokens.cached_prompt` stays 0 there: the whole prompt is
+paid on every call. The OpenAI / Azure path caches the prefix by itself.
+
+**Prompt versions.** `PROMPT_VERSION` 2.5; B11 1.0.
+
+**Tests:** two more (41/41). One slows file loading by 2.1 s and checks the
+time sent is still the second the question was asked; it fails if the time is
+taken after loading.
+
+---
+
+## 17. A run cut short still ends with an answer, on time (2026-12-30)
+
+**Asked:** when a run breaks off - time, an error - it should still reach the
+final phase and give an answer, without running past the time limit.
+
+**What happened before**, measured with a scripted LLM:
+
+| Cut short by | Answer | Time |
+|---|---|---|
+| an LLM call that hangs mid-run | none from the model: the last 5 tool results as raw JSON | on time (async client) |
+| the gateway failing mid-run (temporary errors, retries used up) | **none**: "The run stopped because the LLM call failed", whatever had been fetched | - |
+| the step limit | the model's ✓, but `stopped_reason` said `final_answer` | - |
+| a hung **synchronous** client (as in `test.py`) | raw JSON | **25 s for an 8 s limit**: `asyncio.run` joined the abandoned worker thread |
+
+The 90% check only ran between steps and kept no time for the final call, so
+the final call itself could be the one the limit cut.
+
+**Now:**
+
+- **A reserve for the answer.** `finish_reserve_seconds` (default 20% of
+  `timeout_seconds`, at most 60, never over half) is kept at the end. Work runs
+  until `timeout_seconds - reserve`, cut there by `wait_for` if a step is still
+  running; before each step, `_time_for_another_step` stops starting new ones
+  that would not finish in time, judged by the average step so far. For
+  `timeout_seconds=600` work still ends at 540 s, as the 90% check did; for the
+  default 300 at 240 s instead of 270.
+- **One place that finishes.** `arun` -> `_finish_late`, for every way the loop
+  can end without an answer (time, steps, LLM error): one forced `final_answer`
+  call with all the time left, bounded by `wait_for`; if it cannot be made or
+  does not arrive, `_answer_from_evidence` as before. Before the call, tool
+  calls cut off mid-run get a `not_run` result (`_close_open_tool_calls` - a
+  provider rejects a history with an unanswered tool call), and sub-task
+  findings that had not reached the history yet are added
+  (`_report_finished_tasks`).
+- **LLM errors.** A temporary error (429 / 5xx / timeout, retries used up)
+  gets the final call; a permanent one (auth, bad request, context too long)
+  would fail the same way, so the answer is built from the results. Either
+  way `response` is an answer, not just the error; `status` stays `llm_error`.
+- **`stopped_reason`** is `max_iterations` when the steps ran out; it stayed
+  `final_answer` before (`"final_answer" or "max_iterations"` is always the
+  first).
+- **`run()` returns on time** with a synchronous client: `_run_to_end` runs the
+  loop like `asyncio.run` but closes it without joining worker threads. The
+  abandoned call ends in the background.
+- **Sub-agents** get the working time left minus a margin (5%, at most 2 s),
+  so their findings are in the history before the working time ends; before,
+  the time left minus the reserve - the same up to that margin.
+- **The status line** shows the working time (`time 120s/540s`), not the whole
+  limit, so the model wraps up before the reserve. That number is the only
+  model-facing change; the prompts are unchanged.
+- `_override`, used only by the old 90% check, is gone.
+
+**Tests:** six more (47/47): hang mid-run (async and sync - both answer within
+the limit), the final call itself hanging (stops at the limit, answer from the
+results), a temporary and a permanent LLM error, the step limit, tool calls cut
+off mid-run.
+
+**Live check** (Claude Sonnet 4.6 through the gateway, the portfolio file), with
+expected figures worked out from the file in plain Python:
+
+| Question | Expected | Result |
+|---|---|---|
+| allocation by asset class, % | 63.10 / 24.27 / 7.00 / 5.63 | exact, one `aggregate` with `percent_of_total` |
+| unrealized return % per client | -4.70 / +4.50 / -3.98 | exact; 8 calls - it did not use `compute` per group |
+| % of holdings in loss (data wrapped as `dto: [...]`) | 49 of 126 = 38.89% | exact, with a metric `where`; per class exact too |
+| transactions in "the last 30 days" | data ends 2026-10-29: Sep 30 - Oct 29, 165 txns | knew today, found nothing, fell back - but to Oct 1 - 29 (29 days, 57 txns) |
+| the test.py question with a 45 s limit | a written answer within 45 s | 45.4 s, but the final answer did not fit: raw results |
+
+Two follow-ups from it:
+
+- **The reserve has a floor of 20 s.** Claude took 10-18 s for any reply of
+  700-1,000 tokens; 20% of 45 s is 9 s, so the final answer never fitted. Now
+  `min(60, max(20, 20%))`, at most half the limit - unchanged from 100 s up.
+  With it: **40.7 s**, the model's own answer. Under 45 s left, the final call
+  also asks for a short answer.
+- **Dates (B11 1.1).** Python now writes the last-30-days window into the
+  prompt ("2026-12-01 to 2026-12-30") with the rule "count both ends". The
+  window relative to today was right after that (it was Nov 30 before, 31
+  days); the fallback to the end of the data was still Oct 1 - 29, which the
+  model even called "29 days". A prompt rule does not make the model do date
+  arithmetic: the reliable fix is a tool-side window (for example a `where`
+  operator for "the last N days of this field"), not done yet.

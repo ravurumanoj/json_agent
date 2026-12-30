@@ -52,7 +52,7 @@ import time
 import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time as time_of_day
+from datetime import date, datetime, time as time_of_day, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -823,7 +823,7 @@ class JsonAgentService:
         self.llm = llm
         self.model = model
         self.config = config or JsonAgentConfig()
-        self.adapter = detect_adapter(llm, model)
+        self.adapter = detect_adapter(llm, model, self.config.max_output_tokens)
         self.verbose = verbose
         self.excel_sheets_as_datasets = excel_sheets_as_datasets
         self.cache_size = max(0, int(cache_size))
@@ -1062,11 +1062,15 @@ class JsonAgentService:
             datasets: already-loaded datasets to add to the loaded ones.
             instructions: your own instructions for this question, added to
                 the ones the service was created with.
+
+        The UTC time is taken first, when the question is received, and that
+        one time is given to every LLM call made for it.
         """
+        received = datetime.now(timezone.utc)
         agent, reports, failure = self._prepare(sources, datasets, mode, instructions)
         if failure is not None:
             return failure
-        result = agent.run(question)
+        result = agent.run(question, now=received)
         result.load_report = [report.as_dict() for report in reports]
         return result
 
@@ -1082,11 +1086,15 @@ class JsonAgentService:
 
         Reading files is blocking work, so it runs in a worker thread and the
         event loop keeps serving other requests meanwhile.
+
+        The UTC time is taken first, when the question is received, and that
+        one time is given to every LLM call made for it.
         """
+        received = datetime.now(timezone.utc)
         agent, reports, failure = await asyncio.to_thread(self._prepare, sources, datasets, mode, instructions)
         if failure is not None:
             return failure
-        result = await agent.arun(question)
+        result = await agent.arun(question, now=received)
         result.load_report = [report.as_dict() for report in reports]
         return result
 

@@ -112,7 +112,21 @@ class JsonAgentConfig(BaseModel):
     max_parallel_tool_calls: int = Field(8, ge=1, description="Tool calls run at the same time from one reply.")
     max_tool_result_tokens: int = Field(6000, ge=200, description="Bigger tool results are paged, never cut silently.")
     timeout_seconds: float = Field(300.0, gt=0, description="Whole run, in seconds (5 minutes).")
+    finish_reserve_seconds: float | None = Field(
+        None,
+        ge=0,
+        description="Seconds at the end of the run kept for writing the final answer, which no other "
+        "step may use, so a run cut short still ends with an answer. Default: 20% of timeout_seconds, "
+        "at least 20 and at most 60; never more than half of it.",
+    )
     answer_style: Literal["brief", "detailed"] = Field("detailed", description="Length of the final answer: a short summary or a fuller explanation.")
+    max_output_tokens: int = Field(
+        30_000,
+        ge=256,
+        description="Longest reply the model may write, for clients whose API needs a limit (Anthropic). "
+        "A detailed answer that lists many records needs the room; the model stops when it is done, "
+        "so a high limit costs nothing extra. OpenAI-compatible clients get no limit: the model's own applies.",
+    )
 
     # --- context and compaction ------------------------------------------
     context_budget_tokens: int = Field(50_000, ge=1000, description="Our working context limit.")
@@ -1158,6 +1172,7 @@ def resolve_path(
     data: Any,
     path: Sequence[Any],
     missing: list[dict] | None = None,
+    notes: list[str] | None = None,
 ) -> list[tuple[list[Any], Any]]:
     """Follow a path and return every ``(concrete path, value)`` it points at.
 
@@ -1169,42 +1184,138 @@ def resolve_path(
     A fixed element that fits nothing at all raises :class:`ToolFailure` with
     the keys that do exist, so the LLM can correct itself in one turn.
 
+    A field name sent where a list sits - ``["dto", "portfolioIds"]`` when
+    ``dto`` is a list - is read as ``["dto", "*", "portfolioIds"]``, and the
+    schema's own ``[*]`` / ``{*}`` written into a path as ``"*"``.  Both are
+    tried only when the path would otherwise fail outright, so a path that
+    works is never read differently; the rewrite is reported in ``notes``.
+
     Args:
         data: the dataset to walk.
         path: the path as a list of keys / indexes.
         missing: optional list that collects ``{"path", "reason"}`` for every
             branch that was skipped.
+        notes: optional list that gets one line when the path was read in the
+            forgiving way described above.
     """
     found: list[tuple[list[Any], Any]] = [([], data)]
+    read_as: list[Any] = []  # the path as it was really followed
+    rewritten = False
     for element in path:
         following: list[tuple[list[Any], Any]] = []
         if element == "*":
-            for so_far, value in found:
-                if isinstance(value, dict):
-                    following.extend((so_far + [key], item) for key, item in value.items())
-                elif isinstance(value, list):
-                    following.extend((so_far + [index], item) for index, item in enumerate(value))
-                elif missing is not None:
-                    missing.append({"path": so_far, "reason": f"not a list or object ({type_name(value)})"})
-            if not following:
-                raise ToolFailure(
-                    "wildcard_no_match",
-                    f"\"*\" after {path_text(found[0][0])} matched nothing (there is no list or object there)",
-                    hint="check the shape with get_schema",
-                )
+            following = _expand_all(found, missing)
+            read_as.append("*")
         else:
-            errors: list[ToolFailure] = []
+            failures: list[tuple[list[Any], Any, ToolFailure]] = []
             for so_far, value in found:
                 try:
                     following.append((so_far + [element], _step_into(value, element, so_far)))
                 except ToolFailure as failure:
-                    errors.append(failure)
+                    failures.append((so_far, value, failure))
+            if not following and failures:
+                following = _forgiving_step(found, element, failures, missing, read_as)
+                if not following:
                     if missing is not None:
-                        missing.append({"path": so_far + [element], "reason": failure.message})
-            if not following and errors:
-                raise errors[0]
+                        missing.extend({"path": so_far + [element], "reason": failure.message} for so_far, _, failure in failures)
+                    raise failures[0][2]
+                rewritten = True
+            else:
+                if missing is not None:
+                    missing.extend({"path": so_far + [element], "reason": failure.message} for so_far, _, failure in failures)
+                read_as.append(element)
         found = following
+    if rewritten and notes is not None:
+        notes.append(
+            f"path {compact_json(list(path))} was read as {compact_json(read_as)}, i.e. every item of "
+            "each list on the way; write \"*\" (all items) or an index after a list yourself"
+        )
     return found
+
+
+def _expand_all(found: list[tuple[list[Any], Any]], missing: list[dict] | None) -> list[tuple[list[Any], Any]]:
+    """One ``"*"`` step: every key of each object and every item of each list."""
+    following: list[tuple[list[Any], Any]] = []
+    for so_far, value in found:
+        if isinstance(value, dict):
+            following.extend((so_far + [key], item) for key, item in value.items())
+        elif isinstance(value, list):
+            following.extend((so_far + [index], item) for index, item in enumerate(value))
+        elif missing is not None:
+            missing.append({"path": so_far, "reason": f"not a list or object ({type_name(value)})"})
+    if not following:
+        raise ToolFailure(
+            "wildcard_no_match",
+            f"\"*\" after {path_text(found[0][0])} matched nothing (there is no list or object there)",
+            hint="check the shape with get_schema",
+        )
+    return following
+
+
+def _forgiving_step(
+    found: list[tuple[list[Any], Any]],
+    element: Any,
+    failures: list[tuple[list[Any], Any, ToolFailure]],
+    missing: list[dict] | None,
+    read_as: list[Any],
+) -> list[tuple[list[Any], Any]]:
+    """Read a path element that fitted nothing the way the model meant it.
+
+    Called only when every branch failed, so it can never change a path that
+    works.  Returns ``[]`` when neither reading fits either; the caller then
+    raises the original error, unchanged.
+
+    1. ``"[*]"`` / ``"{*}"`` - the schema text's notation copied into a path -
+       means ``"*"``, as ``get_schema`` already reads it.
+    2. A field name sent where a list sits is looked up in every item of that
+       list: the model skipped the ``"*"``.  This is what happens when a
+       response wraps its records in a list of one (``"dto": [{...}]``), which
+       reads like a plain object in the schema.
+    """
+    if element in ("[*]", "{*}"):
+        skipped_here: list[dict] = []
+        try:
+            following = _expand_all(found, skipped_here)
+        except ToolFailure:
+            return []
+        if missing is not None:
+            missing.extend(skipped_here)
+        read_as.append("*")
+        return following
+
+    if not isinstance(element, str) or element == "*":
+        return []
+    try:
+        int(element)
+        return []  # a number written as text is an index, and that one was out of range
+    except ValueError:
+        pass
+    if not any(isinstance(value, list) for _, value in found):
+        return []
+
+    following: list[tuple[list[Any], Any]] = []
+    skipped: list[dict] = []
+    for so_far, value in found:
+        if not isinstance(value, list):
+            continue
+        for index, item in enumerate(value):
+            try:
+                following.append((so_far + [index, element], _step_into(item, element, so_far + [index])))
+            except ToolFailure as failure:
+                skipped.append({"path": so_far + [index, element], "reason": failure.message})
+    if not following:
+        return []
+    if missing is not None:
+        # Branches that were not lists keep their own reason; list items
+        # without the key are reported exactly as an explicit "*" reports them.
+        missing.extend(
+            {"path": so_far + [element], "reason": failure.message}
+            for so_far, value, failure in failures
+            if not isinstance(value, list)
+        )
+        missing.extend(skipped)
+    read_as.extend(["*", element])
+    return following
 
 
 def get_field(record: Any, field: Any) -> Any:

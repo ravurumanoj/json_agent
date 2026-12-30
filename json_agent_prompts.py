@@ -68,10 +68,12 @@ __all__ = [
     "forced_finish_prompt",
     "tool_reference",
     "phase_versions",
+    "now_block",
+    "now_line",
     "PROMPT_VERSION",
 ]
 
-PROMPT_VERSION = "2.3"
+PROMPT_VERSION = "2.7"
 """Version of this whole file.  Bump it when the wording changes in a way worth comparing.
 
 The versions are reported in ``result.debug.prompt_versions``, and the question
@@ -149,7 +151,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Besides a record's own fields you can use _key (its key in a keyed collection), _index "
         "(its position in a list), _parent_key (the record it sits under) and the id fields of "
         "the records above it (e.g. <parent>_id), so nested records can be told apart by parent. "
-        "USE for 'which records...', 'top N...', 'rows where...'. "
+        "USE for 'which records...', 'top N...', 'rows where...', 'list / show / history of...'. "
         "DO NOT use when you only need one total - use aggregate. "
         'SHAPE: {"path": ["<key>"], "where": {"all": [{"field": "<field>", "op": "==", '
         '"value": "<value>"}]}, "compute": {"<alias>": "<field> * <field>"}, '
@@ -162,10 +164,18 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "group_by takes field names, including _key and _parent_key to group items by the "
         "record they sit under, and the id fields of the records above them (e.g. <parent>_id) "
         "for a breakup per parent record in a single call. "
-        "USE for every total, average, count or ranking by group. "
-        "DO NOT add values up yourself. "
+        "Percentages come out of the same call: percent_of_total on a count or sum metric gives "
+        "each group's share of the total over ALL groups (right even when limit shows only the "
+        "top few), a metric's own 'where' counts only the records that meet a condition, and "
+        "'compute' divides metric aliases per group - a ratio of two totals, a rate, the share "
+        "of a subset. "
+        "USE for every total, average, count, share (%) or ranking by group. "
+        "DO NOT add values up yourself, or work a share out per group with calculate. "
         'SHAPE: {"path": ["*", "<field>", "*"], "metrics": [{"op": "sum", '
-        '"expr": "<field> * <field>", "alias": "<alias>"}], "group_by": ["<field>"]}'
+        '"expr": "<field> * <field>", "alias": "<alias>"}], "group_by": ["<field>"]}. '
+        'Shares: {"metrics": [{"op": "sum", "field": "<field>", "alias": "<a>", '
+        '"percent_of_total": true}, {"op": "sum", "field": "<field>", "alias": "<b>"}], '
+        '"group_by": ["<field>"], "compute": {"<alias>": "<a> / <b> * 100"}}'
     ),
     "join_records": (
         "Match the records of two datasets, or of two sections, on a key and work with them "
@@ -181,7 +191,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Arithmetic on numbers you already have: differences, percentages, ratios, totals "
         "across datasets. Allowed: + - * / // % ** and abs, round, min, max, sum, avg, sqrt. "
         "USE for every calculation that is not a plain aggregate, including the last step of "
-        "the answer. "
+        "the answer. A share or a ratio for every group of a breakdown comes from aggregate "
+        "itself (percent_of_total, compute), not from one calculate per group. "
         "DO NOT do arithmetic in your head. "
         'SHAPE: {"expression": "(a - b) / b * 100", "variables": {"a": "<number>", '
         '"b": "<number>"}}'
@@ -245,7 +256,7 @@ see what tools return.
 
 B2_WORKFLOW = Prompt(
     "B2",
-    "2.2",
+    "2.4",
     """## How to work
 1. Decide what the question asks for: which records, which fields, which filter,
    which calculation, and the form of the answer (a number, a list, a ranking, a
@@ -297,7 +308,8 @@ B2_WORKFLOW = Prompt(
    per-record rate column: sum the parts, then divide. When the records already
    carry that rate per row, read one record to see which two fields it divides and
    use the SAME two for the group, so your rate means what the data means by it.
-   Say which basis you used.
+   Say which basis you used. `aggregate` does this in one call: the two sums as
+   metrics, divided in its `compute`.
 5. Tool results warn you when a total or a ranking mixes units. There are exactly
    two cases and they are not alternatives - read which one the warning is:
    a) It NAMES a field already on one basis. Redo the call on that field and answer
@@ -314,8 +326,18 @@ B2_WORKFLOW = Prompt(
    actually present - then use the nearest sensible one and say in the answer which
    value you matched it to. Only call something absent after looking for near
    matches and related fields.
-7. Fetch only what you need, working from the schema down to the values. Never ask
-   for a whole dataset.
+7. Fetch what the question needs, working from the schema down to the values - never
+   a whole dataset. Two kinds of question need more than a figure or two:
+   - A LIST the user wants to see - a transaction history or statement for a period,
+     the holdings of a portfolio, the records that meet a condition: fetch the
+     records themselves with `query_records` - `select` the fields a reader needs
+     (date, type, name or id, quantity, price, amount, and the parent ids), `sort` by
+     date - and page with `offset` until you have them all, up to 100. A total or a
+     count per group goes beside the list, never in place of it.
+   - A SUMMARY, an overview or the details of a client, portfolio or other record:
+     look at every section that record has in the schema and fetch each one that
+     holds facts about it - in one reply, so they run together - before you write.
+     A summary built from two sections out of ten is not a summary.
 8. Do every calculation with a tool, the last step of the answer included - counts
    ("3 of 12") and comparisons ("twice", "a gap of") too, not only the headline.
 9. Call independent tools in the SAME reply - they run at the same time - for example
@@ -334,18 +356,23 @@ B2_WORKFLOW = Prompt(
 
 B3_TOOL_GUIDE = Prompt(
     "B3",
-    "2.1",
+    "2.3",
     """## Which tool to use
 - Do not know where something is -> `search` (it returns the record as well).
 - Do not know the shape -> `get_schema`.
 - Know the path -> `get_values` (several paths in one call).
 - Need the records that match a condition, or a top-N list -> `query_records`.
+- Need the records themselves - a history, a statement, a list to show -> `query_records`
+  with `select` and `sort`, paged with `offset` until all of them are in.
 - Need several fields of many records side by side - a table, a ranking, a
   comparison -> `query_records` with `select` and `sort`: each row keeps its own
   names and ids, and the tool sorts. Attach a name to a figure only from the same
   row, or by matching an id - never by position in separate lists, and never from
   the schema's example values.
 - Need a total, an average, a count or a ranking by group -> `aggregate`.
+- Need each group's share of the total (%), a ratio of two totals per group, or the
+  share of records that meet a condition -> `aggregate` with `percent_of_total`, a
+  metric's own `where`, and `compute`, in the same call - never one `calculate` per row.
 - Need two sets of records matched on a shared key -> `join_records`.
 - Need arithmetic on numbers you already have -> `calculate`.
 - Have the answer -> `final_answer`, alone.""",
@@ -374,7 +401,7 @@ a sentence would not carry, and keep it to 5 rows.""",
     ),
     "detailed": Prompt(
         "B5",
-        "3.0",
+        "3.1",
         """## Answer style
 Write for someone who knows the business but has never seen this data. Lead with
 the short version, then give the detail: a reader who stops after the first two
@@ -383,9 +410,11 @@ question needs.
 
 1. ANSWER FIRST. One or two plain sentences that answer exactly what was asked,
    with the headline figure inside them.
-2. THEN EXPLAIN, briefly: what the figures are made of, what drives them, how they
-   compare with the rest of the data, and anything surprising in them. Give the
-   ranking or the split around a headline number, not the headline alone.
+2. THEN EXPLAIN: what the figures are made of, what drives them, how they compare
+   with the rest of the data - and with the targets, benchmarks or earlier periods,
+   where you fetched those - and what stands out: concentrations, outliers, gaps,
+   changes over time. Give the ranking or the split around a headline number, not
+   the headline alone.
 3. Every claim that something is the biggest, the most, the highest or the worst
    carries the figure it rests on, and the next one down to show the gap. A winner
    with no number beside it is not an answer. If the question asks for two things,
@@ -394,10 +423,16 @@ question needs.
    - a ranking, a breakdown or a comparison reads better as rows than as a sentence
    full of numbers. Keep the sentences for what a table cannot say: why a figure is
    what it is, and what it means.
-5. The answer text stands on its own: the reader sees it and not `key_values`, so
+5. SHOW WHAT WAS ASKED TO BE SEEN. When the question asks for a list, a history or
+   the details of something, the records themselves are the answer: show them, one
+   row per record with the fields that matter, then the totals and what they mean.
+   A summary of a client or a portfolio gives a short part for each section you
+   read - profile, valuation, performance, risk, allocation, holdings, activity,
+   alerts - each with its own figures.
+6. The answer text stands on its own: the reader sees it and not `key_values`, so
    every number you put there appears in the text as well, labelled with its unit
    or currency.
-6. Close with the boundaries of the answer, as short bullets:
+7. Close with the boundaries of the answer, as short bullets:
    - how many records it covers, out of how many in the dataset;
    - the field and the basis used, and why that one (especially where several
      could have been chosen, or where values had to be put on a common basis);
@@ -406,15 +441,17 @@ question needs.
      exact one;
    - what the data does NOT let you say about the question.
 
-Keep every number exactly as the tools returned it. Do not pad: each sentence must
-tell the reader something they could act on. Let the question set the length: one
-figure asked for gets a few sentences and no table, while "compare", "break down",
-"list" or "by <group>" gets a table with the walk-through around it.""",
+Keep every number exactly as the tools returned it. Describe clearly everything you
+fetched that bears on the question, and nothing you did not fetch. Do not pad: each
+sentence must tell the reader something they could act on. Let the question set the
+form: one figure asked for gets a few sentences and no table, while "compare",
+"break down", "list", "history", "details", "summary" or "by <group>" gets tables
+with the walk-through around them.""",
     ),
 }
 B10_FORMAT = Prompt(
     "B10",
-    "1.0",
+    "1.1",
     r"""## Formatting
 `answer` is shown to the user as rendered Markdown, so write Markdown, and keep to
 the part of it that renders:
@@ -436,17 +473,21 @@ one-row table, and never a table that only repeats the sentence above it.
 
 **Which columns.** Only the ones that answer the question, plus the one or two that
 make the figure readable: the rank, the share of the total, the gap to the next
-row, the count behind an average. Two to five columns is normal; past six it stops
-being readable, and a table is never widened with every field the schema happens to
-have.
+row, the count behind an average. Two to five columns is normal - up to seven for a
+list of records; past that it stops being readable, and a table is never widened
+with every field the schema happens to have.
 - The first column names the row - the item, group or period. The measure asked
   about comes next, and the rows are sorted by it unless the question asks for
   another order.
 - The unit, currency or basis goes in the header, not in every cell.
 - Values exactly as the tools returned them. A value that is missing or was skipped
   is `n/a`, with the reason in the scope lines - never an empty cell.
-- About 10 rows is the limit. When there are more, show the top ones and say in the
-  text how many there are altogether.
+- A ranking or a breakdown: about 10 rows. When there are more, show the top ones
+  and say in the text how many there are altogether.
+- A list the question asks to see - a transaction history, a statement, holdings,
+  the records that matched - is shown whole, one row per record, in date order for a
+  history, up to 100 rows. With more, show 100 and say how many there are in total
+  and how to narrow the request.
 
 **For a comparison**, the things compared are the rows and the measures are the
 columns. With exactly two, a column each plus a `Difference` or `Change (%)` column
@@ -530,6 +571,41 @@ This is an internal task: another agent writes the answer the user reads. Give t
 values plainly - no tables, no formatting, no closing summary.""",
     ["sub_question", "upstream_findings"],
 )
+
+B11_NOW = Prompt(
+    "B11",
+    "1.1",
+    """## Current date and time
+$now. Work out anything the question says relative to now - today, this week or
+month, the last 30 days, year to date, an age or a tenure - from this date, and
+write the exact dates you used. Count both ends: N days ending on a date start
+N-1 days before it, so the last 30 days are $last30 and the 30 days ending on
+any other date start 29 days before that date. The data may stop earlier: when
+the period asked for is not in it, say up to which date the data goes and
+answer for the same length of period ending on that date.""",
+    ["now", "last30"],
+)
+
+
+def now_line(moment: Any) -> str:
+    """``moment`` (a UTC datetime) as one line of text, e.g.
+    ``2026-12-30 11:42:05 UTC (Wednesday)``."""
+    return f"{moment:%Y-%m-%d %H:%M:%S} UTC ({moment:%A})"
+
+
+def now_block(moment: Any) -> tuple[str, dict[str, str]]:
+    """Block B11: the date and time of the run, and its version.
+
+    It goes at the very end of the system prompt and is taken once per run,
+    so every call of the run sends the same text and the prompt cache keeps
+    working; only the part after the static prompt changes between runs.
+    """
+    from datetime import timedelta
+
+    today = moment.date()
+    last30 = f"{today - timedelta(days=29):%Y-%m-%d} to {today:%Y-%m-%d}"
+    return B11_NOW.render(now=now_line(moment), last30=last30), {B11_NOW.name: B11_NOW.version}
+
 
 def build_system_prompt(
     dataset_catalog: str,
@@ -755,6 +831,9 @@ NOTES: dict[str, str] = {
     "N7": "Remember to call `next_step` with `thought` and `next_phase` in every reply.",
     "N8": "$detail",
     "N9": "Put your answer into `final_answer`, with the evidence paths and the calculations you used.",
+    "N10": "A table in your answer is broken: $detail. Every row needs exactly as many cells as its "
+    "header, with — for an empty cell, or the values land under the wrong columns. Send `final_answer` "
+    "again with the tables fixed; nothing else needs to change.",
 }
 
 

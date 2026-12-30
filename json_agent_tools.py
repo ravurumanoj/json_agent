@@ -34,7 +34,7 @@ import threading
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -119,6 +119,7 @@ __all__ = [
     "TOOL_NAMES",
     "TOOL_BY_NAME",
     "DATA_TOOLS",
+    "CONTROL_TOOLS",
     "build_tool_definitions",
     "Row",
     "collect_rows",
@@ -160,7 +161,7 @@ class Row:
         return get_field(self.record, field)
 
 
-def collect_rows(dataset: Dataset, path: Sequence[Any]) -> list[Row]:
+def collect_rows(dataset: Dataset, path: Sequence[Any], notes: list[str] | None = None) -> list[Row]:
     """Read the records a tool should work on.
 
     ``path`` may point at a list of objects, at a keyed collection, or use
@@ -168,8 +169,11 @@ def collect_rows(dataset: Dataset, path: Sequence[Any]) -> list[Row]:
     Each row also carries the id fields (``client_id``, ``portfolioId``) of the
     records it sits in, so a holding reached through clients and portfolios
     can be filtered and grouped per client or per portfolio.
+
+    ``notes`` gets a line when the path had to be read forgivingly (see
+    :func:`resolve_path`), so the model learns what it was really given.
     """
-    rows = _collect_rows(dataset, path)
+    rows = _collect_rows(dataset, path, notes)
     cache: dict[tuple, dict] = {}
     for row in rows:
         for name, value in _parent_ids(dataset.data, row.meta["_path"][:-1], cache).items():
@@ -197,9 +201,9 @@ def _is_id_field(name: Any) -> bool:
     return isinstance(name, str) and len(name) > 2 and (name.casefold().endswith("_id") or name.endswith("Id"))
 
 
-def _collect_rows(dataset: Dataset, path: Sequence[Any]) -> list[Row]:
+def _collect_rows(dataset: Dataset, path: Sequence[Any], notes: list[str] | None = None) -> list[Row]:
     """The records at ``path``, with their ``_key`` / ``_index`` / ``_path``."""
-    found = resolve_path(dataset.data, list(path))
+    found = resolve_path(dataset.data, list(path), notes=notes)
     rows: list[Row] = []
 
     if len(found) == 1 and not any(element == "*" for element in path):
@@ -595,6 +599,16 @@ class Metric(BaseModel):
     field: str | None = Field(None, description="Field to work on. Not needed for count.")
     expr: str | None = Field(None, description='Arithmetic over the fields of each record, instead of one field.')
     alias: str | None = Field(None, description="Name of this number in the result.")
+    where: dict | None = Field(
+        None,
+        description="Only the records that also pass this filter count toward this metric (same shape as "
+        "the main where), e.g. how many meet a condition, beside a count of all of them.",
+    )
+    percent_of_total: bool = Field(
+        False,
+        description="count or sum with group_by: also give each group's share of the total over all groups, "
+        "in % (as <alias>_pct), and that total. value_counts: each value's share, in %.",
+    )
 
 
 class AggregateArgs(BaseModel):
@@ -607,6 +621,12 @@ class AggregateArgs(BaseModel):
     metrics: list[Metric] = Field(..., min_length=1, description="The numbers to work out.")
     where: dict | None = Field(None, description="Same filter shape as query_records.")
     group_by: list[str] | None = Field(None, description='Group the records by these fields first, then work out the metrics per group.')
+    compute: dict[str, str] | None = Field(
+        None,
+        description='Arithmetic over the metric aliases, per group (or over the single result), after the '
+        'metrics: {"<alias>": "<metric alias> / <metric alias> * 100"} for a ratio, rate or percentage. '
+        "Sort can use these aliases.",
+    )
     sort: list[SortSpec] | None = Field(None, description="Sort the groups, e.g. by a metric alias.")
     limit: int | None = Field(None, ge=1, le=500, description="Keep only this many groups (top-N after sorting).")
     offset: int = Field(0, ge=0, description="Skip this many groups, after sorting (paging).")
@@ -912,6 +932,9 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
 TOOL_BY_NAME: dict[str, ToolSpec] = {spec.name: spec for spec in TOOL_SPECS}
 TOOL_NAMES: tuple[str, ...] = tuple(spec.name for spec in TOOL_SPECS)
 DATA_TOOLS: tuple[str, ...] = tuple(spec.name for spec in TOOL_SPECS if not spec.control)
+# final_answer and next_step: the model's decisions, written as tool calls.
+# Nothing runs for them, so they are never counted as tool executions.
+CONTROL_TOOLS: tuple[str, ...] = tuple(spec.name for spec in TOOL_SPECS if spec.control)
 
 
 def _strip_schema(schema: Any) -> Any:
@@ -1492,7 +1515,7 @@ class ToolBox:
 
             branch_problems: list[dict] = []
             try:
-                found = resolve_path(dataset.data, request.path, missing=branch_problems)
+                found = resolve_path(dataset.data, request.path, missing=branch_problems, notes=notes)
             except ToolFailure as failure:
                 missing.append(
                     {
@@ -1594,7 +1617,8 @@ class ToolBox:
     def tool_query_records(self, args: QueryRecordsArgs) -> ToolResult:
         """Filter, calculate, sort and pick fields over records."""
         dataset = self.store.get(args.dataset)
-        rows = collect_rows(dataset, args.path)
+        path_notes: list[str] = []
+        rows = collect_rows(dataset, args.path, path_notes)
         report = FilterReport()
         where = parse_where(args.where)
 
@@ -1606,7 +1630,7 @@ class ToolBox:
         window = ordered[args.offset : args.offset + args.limit]
         out_rows = [self._project(row, args.select, args.depth) for row in window]
 
-        notes: list[str] = []
+        notes: list[str] = list(path_notes)
         if not matched and rows:
             notes.append("no record matched the filter; check the field names and values in the schema")
             # Say what the field really contains, so a near-miss on a name is
@@ -1697,7 +1721,8 @@ class ToolBox:
     def tool_aggregate(self, args: AggregateArgs) -> ToolResult:
         """count / sum / avg / min / max / median / distinct, with group-by."""
         dataset = self.store.get(args.dataset)
-        rows = collect_rows(dataset, args.path)
+        path_notes: list[str] = []
+        rows = collect_rows(dataset, args.path, path_notes)
         report = FilterReport()
         where = parse_where(args.where)
         matched = [row for row in rows if row_matches(row, where, report)]
@@ -1727,7 +1752,11 @@ class ToolBox:
         else:
             groups[()] = matched
 
+        # A metric's own filter is checked once, before any group runs, so a
+        # malformed one fails the call instead of every group in turn.
+        metric_wheres = [parse_where(metric.where) for metric in args.metrics]
         used = missing_values = invalid_values = 0
+        numeric_rows_seen = 0  # rows that reached a numeric metric, after its own filter
         results: list[dict] = []
         for key, group_rows in groups.items():
             entry: dict[str, Any] = {}
@@ -1735,10 +1764,15 @@ class ToolBox:
                 for name, value in zip(args.group_by, shown[key]):
                     entry[field_label(name)] = value
                 entry["count"] = len(group_rows)
-            for metric in args.metrics:
+            for metric, metric_where in zip(args.metrics, metric_wheres):
                 alias = metric.alias or _metric_alias(metric)
-                value, counts = _run_metric(metric, group_rows, report)
+                metric_rows = group_rows
+                if metric_where is not None:
+                    metric_rows = [row for row in group_rows if row_matches(row, metric_where, report)]
+                value, counts = _run_metric(metric, metric_rows, report)
                 entry[alias] = value
+                if metric.op in _NUMERIC_OPS:
+                    numeric_rows_seen += len(metric_rows)
                 if metric.op != "count":
                     # 'count' counts rows, not values, so it stays out of the
                     # value counters that tell the LLM how complete the data was.
@@ -1747,8 +1781,12 @@ class ToolBox:
                     invalid_values += counts[2]
             results.append(entry)
 
-        needs_numbers = any(metric.op in ("sum", "avg", "min", "max", "median") for metric in args.metrics)
-        if needs_numbers and used == 0 and matched:
+        notes: list[str] = list(path_notes)
+        totals = _add_shares(results, args, notes)
+        _compute_over_metrics(results, args, report)
+
+        needs_numbers = any(metric.op in _NUMERIC_OPS for metric in args.metrics)
+        if needs_numbers and used == 0 and matched and numeric_rows_seen:
             field = next((metric.field or metric.expr for metric in args.metrics if metric.field or metric.expr), None)
             examples = _value_examples(matched, field) if field else []
             raise ToolFailure(
@@ -1759,7 +1797,6 @@ class ToolBox:
                 details={"rows_matched": len(matched), "values_missing": missing_values, "values_invalid": invalid_values},
             )
 
-        notes: list[str] = []
         if not matched and rows:
             notes.append("no record matched the filter, so there is nothing to aggregate")
             notes.extend(near_value_notes(rows, where))
@@ -1828,9 +1865,14 @@ class ToolBox:
                 notes.append(
                     f"grouping by {', '.join(field_label(name) for name in args.group_by)} gave "
                     f"{len(results)} group(s) for {len(matched)} row(s), which is close to one group "
-                    "per record; group by a coarser field, or derive one with `compute`, for a summary"
+                    "per record; group by a coarser field, or derive one with query_records `compute` "
+                    "and `save_as`, for a summary"
                 )
             data: Any = {"groups": window, "group_count": len(results)}
+            if totals:
+                # The whole the shares are of, over every group - not only the
+                # ones shown - so the answer can state it without another call.
+                data["totals"] = totals
         else:
             data = results[0] if results else {}
 
@@ -1860,8 +1902,9 @@ class ToolBox:
         """
         left_dataset = self.store.get(args.left.dataset)
         right_dataset = self.store.get(args.right.dataset)
-        left_rows = collect_rows(left_dataset, args.left.path)
-        right_rows = collect_rows(right_dataset, args.right.path)
+        path_notes: list[str] = []
+        left_rows = collect_rows(left_dataset, args.left.path, path_notes)
+        right_rows = collect_rows(right_dataset, args.right.path, path_notes)
 
         right_index: dict[str, list[Row]] = {}
         right_missing_key = 0
@@ -1913,7 +1956,7 @@ class ToolBox:
         window = ordered[args.offset : args.offset + args.limit]
         out_rows = [self._project(row, args.select, args.depth) for row in window]
 
-        notes: list[str] = []
+        notes: list[str] = list(path_notes)
         if args.save_as:
             notes.append(self._save_rows(args, ordered, window, total))
         unmatched_right = [
@@ -2428,10 +2471,131 @@ def _group_display(value: Any) -> Any:
 
 
 def _metric_alias(metric: Metric) -> str:
-    """Default name of a metric in the result, e.g. ``sum_units``."""
+    """Default name of a metric in the result, e.g. ``sum_units``.
+
+    A metric with its own ``where`` gets ``_where`` on the end, so a filtered
+    count never overwrites the plain ``count`` of the group beside it.
+    """
     target = metric.field or metric.expr or "rows"
     clean = re.sub(r"[^0-9a-zA-Z_]+", "_", str(target)).strip("_")
-    return f"{metric.op}_{clean}" if metric.op != "count" else "count"
+    alias = f"{metric.op}_{clean}" if metric.op != "count" else "count"
+    return f"{alias}_where" if metric.where else alias
+
+
+_NUMERIC_OPS = ("sum", "avg", "min", "max", "median")
+_SHARE_OPS = ("count", "sum")  # the metrics whose group values add up to a whole
+_HUNDRED = Decimal(100)
+_SHARE_PLACES = Decimal("0.01")
+
+
+def _share(part: Any, whole: Decimal) -> float | int | None:
+    """``part`` as a percentage of ``whole``, to two decimals, half up."""
+    number = to_number(part)
+    if number.status != "ok" or whole == 0:
+        return None
+    return number_out((number.value / whole * _HUNDRED).quantize(_SHARE_PLACES, rounding=ROUND_HALF_UP))
+
+
+def _add_shares(results: list[dict], args: AggregateArgs, notes: list[str]) -> dict[str, Any]:
+    """``percent_of_total``: each group's share of the whole, as ``<alias>_pct``.
+
+    The whole is taken over every group, before sort, limit and offset, so the
+    shares of a top-N are shares of the real total - which the model could not
+    work out from the groups it is shown.  Returns that total per alias.
+    For ``value_counts`` each value gets its share of the values counted.
+    """
+    totals: dict[str, Any] = {}
+    for metric in args.metrics:
+        if not metric.percent_of_total:
+            continue
+        alias = metric.alias or _metric_alias(metric)
+        if metric.op == "value_counts":
+            for entry in results:
+                items = entry.get(alias)
+                if not isinstance(items, list):
+                    continue
+                whole = sum((Decimal(item["count"]) for item in items if isinstance(item, dict)), Decimal(0))
+                for item in items:
+                    if isinstance(item, dict):
+                        item["pct"] = _share(item["count"], whole)
+            continue
+        if metric.op not in _SHARE_OPS:
+            notes.append(
+                f"percent_of_total works with count, sum and value_counts, so it was not applied to {alias!r} ({metric.op})"
+            )
+            continue
+        if not args.group_by:
+            notes.append(
+                f"percent_of_total on {alias!r} needs group_by: a single result is 100% of itself. For the share "
+                "of a subset, add a second metric with its own 'where' and divide the two in 'compute'"
+            )
+            continue
+        numbers = [to_number(entry.get(alias)) for entry in results]
+        values = [number.value for number in numbers if number.status == "ok"]
+        whole = sum(values, Decimal(0))
+        if whole == 0:
+            notes.append(f"the total of {alias!r} over all groups is 0, so no share could be worked out")
+            for entry in results:
+                entry[f"{alias}_pct"] = None
+            continue
+        if any(value < 0 for value in values) and any(value > 0 for value in values):
+            notes.append(
+                f"{alias!r} is positive in some groups and negative in others, so a share can be below 0% or "
+                "above 100%; say so, or report the positive and the negative groups separately"
+            )
+        for entry in results:
+            entry[f"{alias}_pct"] = _share(entry.get(alias), whole)
+        integral = all(number.integral for number in numbers if number.status == "ok")
+        totals[alias] = number_out(whole, prefer_int=integral)
+    return totals
+
+
+def _compute_over_metrics(results: list[dict], args: AggregateArgs, report: FilterReport) -> None:
+    """``compute`` of aggregate: arithmetic over the metric values of each group.
+
+    This is what makes a ratio of two totals per group - a return on cost, a
+    margin, the share of a subset - one call instead of one ``calculate`` per
+    group.  A group where it cannot run (a division by zero, a metric with no
+    value) gets ``None`` and is reported in ``issues``; it never fails the call.
+    An expression naming something that is not in the result fails at once,
+    with the names that are.
+    """
+    if not args.compute:
+        return
+    group_fields = [field_label(name) for name in args.group_by or []]
+    taken = {metric.alias or _metric_alias(metric) for metric in args.metrics} | set(group_fields)
+    known: set[str] = set()
+    for entry in results:
+        known.update(str(key) for key in entry)
+    for alias, source in args.compute.items():
+        if alias in taken:
+            raise ToolFailure(
+                "invalid_argument",
+                f"compute alias {alias!r} is already the name of a metric or a group field",
+                hint="give the computed value a name of its own",
+            )
+        expression = SafeExpression(source)
+        unknown = [name for name in expression.names if name not in known]
+        if unknown and results:
+            raise ToolFailure(
+                "invalid_expression",
+                f"compute {alias!r} uses {', '.join(repr(name) for name in unknown)}, which is not in the result of this call",
+                hint="compute works on the metric aliases of the same call; names here: " + ", ".join(sorted(known)),
+            )
+        for entry in results:
+            variables = {name: entry.get(name) for name in expression.names}
+            try:
+                value = expression.evaluate(variables)
+            except ToolFailure as failure:
+                entry[alias] = None
+                report.add(
+                    failure.code,
+                    alias,
+                    {"group": {name: entry.get(name) for name in group_fields}, "reason": failure.message},
+                )
+                continue
+            entry[alias] = number_out(value, prefer_int=value == value.to_integral_value())
+        known.add(alias)  # a later compute entry may use this one
 
 
 def _metric_values(metric: Metric, rows: list[Row], report: FilterReport) -> list[tuple[Row, Any]]:

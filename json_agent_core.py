@@ -48,6 +48,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
@@ -82,7 +83,7 @@ try:  # as a package: json_agent_module.json_agent_core
         detect_adapter,
         extract_json_object,
     )
-    from .json_agent_tools import DATA_TOOLS, ToolBox, build_tool_definitions
+    from .json_agent_tools import CONTROL_TOOLS, DATA_TOOLS, ToolBox, build_tool_definitions
 except ImportError:  # the core files dropped into a folder of their own
     import json_agent_prompts as prompts  # type: ignore[no-redef]
     from json_agent_data import (  # type: ignore[no-redef]
@@ -113,7 +114,7 @@ except ImportError:  # the core files dropped into a folder of their own
         detect_adapter,
         extract_json_object,
     )
-    from json_agent_tools import DATA_TOOLS, ToolBox, build_tool_definitions  # type: ignore[no-redef]
+    from json_agent_tools import CONTROL_TOOLS, DATA_TOOLS, ToolBox, build_tool_definitions  # type: ignore[no-redef]
 
 __all__ = [
     "JsonAgent",
@@ -285,8 +286,17 @@ _MONTH_BEFORE_RE = re.compile(_MONTH + r"\s{1,3}$", re.IGNORECASE)
 _MONTH_AFTER_RE = re.compile(r"\s{1,3}(?:of\s+)?" + _MONTH + r"(?![a-z])", re.IGNORECASE)
 
 
+# "12M", "3M", "36M": a period in months ("Trailing 12M TWR"), not millions.
+# With a currency in front ("₹12M") it is an amount, and is checked.
+_PERIOD_RE = re.compile(r"(\d{1,2})[mM]")
+_CURRENCY_BEFORE_RE = re.compile(r"(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp)\s?$", re.IGNORECASE)
+
+
 def _is_calendar(text: str, start: int, end: int, written: str) -> bool:
-    """Is the number at ``text[start:end]`` a year or the day of a date?"""
+    """Is the number at ``text[start:end]`` a year, the day of a date, or a period in months?"""
+    period = _PERIOD_RE.fullmatch(written)
+    if period and int(period.group(1)) <= 60:
+        return not _CURRENCY_BEFORE_RE.search(text[max(0, start - 5) : start])
     if not written.isdigit():
         return False
     value = int(written)
@@ -295,6 +305,53 @@ def _is_calendar(text: str, start: int, end: int, written: str) -> bool:
     return value <= 31 and bool(
         _MONTH_BEFORE_RE.search(text[max(0, start - 12) : start]) or _MONTH_AFTER_RE.match(text, end)
     )
+
+
+_TABLE_SEPARATOR_RE = re.compile(r"\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?")
+
+
+def _table_cells(line: str) -> list[str]:
+    """The cells of one pipe-table row; an escaped ``\\|`` stays inside its cell."""
+    cells = re.split(r"(?<!\\)\|", line.strip())
+    if cells and not cells[0].strip():
+        cells = cells[1:]
+    if cells and not cells[-1].strip():
+        cells = cells[:-1]
+    return cells
+
+
+def _table_problems(text: str) -> list[str]:
+    """Pipe tables in the answer whose rows do not have as many cells as their header."""
+    problems: list[str] = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines) - 1:
+        line = lines[index].strip()
+        if not (line.startswith("|") and _TABLE_SEPARATOR_RE.fullmatch(lines[index + 1].strip())):
+            index += 1
+            continue
+        header = _table_cells(line)
+        bad: list[int] = []
+        row = index + 2
+        while row < len(lines) and lines[row].strip().startswith("|"):
+            if len(_table_cells(lines[row])) != len(header):
+                bad.append(row - index - 1)
+            row += 1
+        if bad:
+            shown = ", ".join(str(number) for number in bad[:12]) + (" ..." if len(bad) > 12 else "")
+            title = " | ".join(cell.strip() for cell in header)[:80]
+            problems.append(
+                f"the table with columns [{title}] has {len(header)} columns, but row(s) {shown} "
+                "have a different number of cells"
+            )
+        index = row
+    return problems
+
+
+# A minus written as the Unicode sign or an en dash right before a digit
+# ("−6.72%", "–4.70%"), as models often write it.  A dash after a letter or a
+# digit is part of an id, a date or a range ("PF-01-01", "1–29") and stays.
+_UNICODE_MINUS_RE = re.compile(r"(?<![\w.,])[\u2212\u2013](?=\d)")
 
 
 def _figures_of(value: Any) -> list[str]:
@@ -306,6 +363,7 @@ def _figures_of(value: Any) -> list[str]:
     if isinstance(value, float):
         return [repr(value)] if math.isfinite(value) else []
     if isinstance(value, str):
+        value = _UNICODE_MINUS_RE.sub("-", value)
         return [
             match.group(0)
             for match in _WRITTEN_NUMBER_RE.finditer(value)
@@ -434,6 +492,15 @@ class _RunState:
     # Every number the sub-agents' tools returned: their toolboxes are their
     # own, so without this a correct consolidated figure looks invented.
     sub_evidence: set[float] = field(default_factory=set)
+    # The date and time every LLM call of this run is told (UTC), taken once.
+    now: datetime | None = None
+    # Seconds from the start by which work must stop; the rest of
+    # timeout_seconds is kept for writing the final answer.
+    work_until: float = float("inf")
+    # Why the loop stopped without an answer (steps or time), for the final call.
+    finish_reason: str | None = None
+    # How many sub-task results the history already carries.
+    findings_sent: int = 0
 
     def elapsed(self) -> float:
         return time.monotonic() - self.started
@@ -451,6 +518,30 @@ def _fingerprint(name: str, arguments: Any) -> str:
     except Exception:  # pragma: no cover - defensive
         normalised = str(arguments)
     return f"{name}|{normalised}"
+
+
+def _run_to_end(coroutine: Any) -> Any:
+    """``asyncio.run``, without waiting for threads the time limit abandoned.
+
+    A synchronous LLM client runs in a worker thread, and a call that hangs
+    cannot be stopped from outside.  ``asyncio.run`` joins every worker
+    thread before it returns, so one hung call held ``run()`` for as long as
+    the client's own timeout - well past ``timeout_seconds``.  Here the
+    answer comes back on time; the abandoned call ends in the background.
+    """
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coroutine)
+    finally:
+        try:
+            pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()  # shuts the worker threads' pool down without waiting for them
 
 
 # ---------------------------------------------------------------------------
@@ -515,7 +606,7 @@ class JsonAgent:
             raise ValueError("pass data=... for one dataset or datasets={...} for several")
         self.config = config or JsonAgentConfig()
         self.name = name
-        self.adapter = detect_adapter(llm, model)
+        self.adapter = detect_adapter(llm, model, self.config.max_output_tokens)
         self.box = ToolBox(dict(datasets) if datasets else {dataset_name: data}, self.config)
         self.limiter = limiter or RateLimiter(
             self.config.requests_per_minute,
@@ -581,23 +672,27 @@ class JsonAgent:
 
     # -- public API --------------------------------------------------------
 
-    def run(self, question: str) -> JsonAgentResult:
+    def run(self, question: str, now: datetime | None = None) -> JsonAgentResult:
         """Answer one question (synchronous).
 
         Safe to call from a thread pool, for example from a FastAPI endpoint
         that is not async.  Inside a running event loop it starts its own loop
         in a worker thread, so it never clashes with the caller's loop.
+
+        ``now`` is when the question was received (UTC); every LLM call of the
+        run is told this time.  Left out, it is taken here, on arrival.
         """
+        now = now or datetime.now(timezone.utc)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.arun(question))
+            return _run_to_end(self.arun(question, now=now))
 
         box: dict[str, Any] = {}
 
         def worker() -> None:
             try:
-                box["result"] = asyncio.run(self.arun(question))
+                box["result"] = _run_to_end(self.arun(question, now=now))
             except BaseException as exc:  # pragma: no cover - re-raised below
                 box["error"] = exc
 
@@ -608,8 +703,14 @@ class JsonAgent:
             raise box["error"]
         return box["result"]
 
-    async def arun(self, question: str) -> JsonAgentResult:
-        """Answer one question (asynchronous)."""
+    async def arun(self, question: str, now: datetime | None = None) -> JsonAgentResult:
+        """Answer one question (asynchronous).
+
+        ``now`` is when the question was received (UTC); every LLM call of the
+        run - sub-agents and compaction included - is told this same time.
+        Left out, it is taken here, before any loading or schema work.
+        """
+        now = now or datetime.now(timezone.utc)
         if not isinstance(question, str) or not question.strip():
             return JsonAgentResult(
                 response="No question was given.",
@@ -621,43 +722,60 @@ class JsonAgent:
         # seconds, so it runs in a thread and the event loop stays free for
         # every other request of the service.
         await asyncio.to_thread(self.system_prompt)
-        state = self._start(question)
+        state = self._start(question, now)
+        # Work stops at work_until; the time after it is kept for the final
+        # answer.  So a run cut short - by the clock, the step limit or a
+        # failing LLM - still ends with an answer the model wrote from what it
+        # found, and still inside timeout_seconds.
+        stopped_by: str | None = None
+        allow_llm = True
+        llm_failed = False
         try:
-            await asyncio.wait_for(self._loop(state), timeout=self.config.timeout_seconds)
+            await asyncio.wait_for(self._loop(state), timeout=max(0.1, state.work_until - state.elapsed()))
         except asyncio.TimeoutError:
-            state.status = "timeout"
+            stopped_by = "the time limit was reached"
             state.stopped_reason = "timeout"
-            self.verbose.event(f"the {self.config.timeout_seconds:.0f}s limit was reached", "red")
-            if state.final_answer is None:
-                self._answer_from_evidence(state, "the time limit was reached")
+            self._record_override(state, "finish", stopped_by)
         except LlmError as error:
-            state.status = "llm_error"
+            llm_failed = True
+            stopped_by = f"the LLM call failed: {error.message}"
             state.stopped_reason = "llm_error"
-            state.response_override = (
-                f"The run stopped because the LLM call failed: {error.message}. "
-                "Everything fetched before that is in debug.steps."
-            )
+            # A permanent error (auth, a bad request, a context that is too long)
+            # would fail the final call the same way, so that one is not tried.
+            allow_llm = error.temporary
             state.debug.errors.append(
                 DebugErrorEntry(iteration=state.iteration, type="llm", message=error.message, code=str(error.status or ""))
             )
             self.verbose.event(f"LLM error: {error.message}", "red")
+        if state.final_answer is None:
+            await self._finish_late(state, stopped_by or state.finish_reason or "the run ended early", allow_llm)
+        if llm_failed:
+            state.status = "llm_error"
         return self._build_result(state)
 
     # -- the loop ---------------------------------------------------------
 
-    def _start(self, question: str) -> _RunState:
+    def _start(self, question: str, now: datetime) -> _RunState:
         """Set up a fresh run: messages, counters and the first phase."""
-        system = self.system_prompt()
+        # The time the question was received goes at the end of the system
+        # prompt, so "this month" or "the last 30 days" can be read against
+        # today.  It is one value for the whole run: every call sends the same
+        # system prompt, and the cached prompt prefix stays valid.
+        now_text, now_version = prompts.now_block(now)
+        system = self.system_prompt() + "\n\n" + now_text
         state = _RunState(
             question=question,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": question}],
             usage=Usage(),
             debug=DebugInfo(
                 llm={"adapter": self.adapter.kind, "model": self.adapter.model_name},
-                prompt_versions=dict(self._prompt_versions),
+                prompt_versions={**self._prompt_versions, **now_version},
                 datasets=self.box.dataset_facts(),
+                now_utc=now.isoformat(timespec="seconds"),
             ),
             started=time.monotonic(),
+            now=now,
+            work_until=self.config.timeout_seconds - self._finish_reserve(),
         )
         state.usage.token_breakdown.method = f"estimated with {tokenizer_name()}"
         state.debug.phases.append(PhaseEntry(phase="analyse", chosen_by="start"))
@@ -667,11 +785,15 @@ class JsonAgent:
     async def _loop(self, state: _RunState) -> None:
         """Run turns until there is an answer, or a limit says stop."""
         while state.iteration < self.config.max_iterations and not state.finished:
+            if not self._time_for_another_step(state):
+                # Another step would run into the time kept for the answer:
+                # stop here, and let the final answer use all the time left.
+                state.finish_reason = "the time limit is close"
+                state.stopped_reason = "timeout"
+                self._record_override(state, "finish", state.finish_reason)
+                return
             state.iteration += 1
             state.usage.iterations = state.iteration
-
-            if state.elapsed() > self.config.timeout_seconds * 0.9 and state.phase != "finish":
-                self._override(state, "finish", "the time limit is close")
 
             if state.phase_changed:
                 state.messages.extend(
@@ -717,8 +839,38 @@ class JsonAgent:
             await self._check_limits(state)
 
         if not state.finished and state.final_answer is None:
-            await self._forced_finish(state, f"the limit of {self.config.max_iterations} steps was reached")
-            state.stopped_reason = state.stopped_reason or "max_iterations"
+            # The answer is written by arun, with the time that is left.
+            state.finish_reason = f"the limit of {self.config.max_iterations} steps was reached"
+            if state.stopped_reason == "final_answer":  # still the default: no other limit stopped it
+                state.stopped_reason = "max_iterations"
+
+    def _finish_reserve(self) -> float:
+        """Seconds kept at the end of the run for the final answer.
+
+        20% of the limit, at least 20 s and at most 60 s, and never more than
+        half the limit.  The floor is what a model needs to write an answer:
+        measured on Claude through the gateway, a reply of 700-1,000 tokens
+        took 10-18 s, so a 9 s reserve (20% of 45 s) always ran out.
+        """
+        half = self.config.timeout_seconds * 0.5
+        if self.config.finish_reserve_seconds is not None:
+            return min(self.config.finish_reserve_seconds, half)
+        return min(60.0, max(20.0, self.config.timeout_seconds * 0.2), half)
+
+    @staticmethod
+    def _time_for_another_step(state: _RunState) -> bool:
+        """Can one more step finish before the working time ends?
+
+        A step is judged by the average of the steps so far, so a run whose
+        steps take 40 s stops starting new ones 40 s before the end, and one
+        whose steps take 5 s works on almost to the end.
+        """
+        elapsed = state.elapsed()
+        if elapsed >= state.work_until:
+            return False
+        if state.iteration == 0:
+            return True
+        return elapsed + elapsed / state.iteration <= state.work_until
 
     def _status_line(self, state: _RunState) -> str:
         """The facts the LLM needs in order to decide for itself.
@@ -736,7 +888,8 @@ class JsonAgent:
             tool_errors=state.tool_errors,
             max_tool_errors=self.config.max_tool_errors_total,
             seconds=state.elapsed(),
-            timeout=self.config.timeout_seconds,
+            # The working time, not the whole limit: the rest is kept for the answer.
+            timeout=min(state.work_until, self.config.timeout_seconds),
         )
 
     def _context_tokens(self, state: _RunState) -> int:
@@ -1041,6 +1194,11 @@ class JsonAgent:
     def _count_tool(self, state: _RunState, call: ToolCallRequest, result: ToolResult, took_ms: float) -> None:
         """Update the tool counters and remember this call for the repeat check."""
         counts = state.usage.tool_calls
+        if call.name in CONTROL_TOOLS:
+            # next_step / final_answer only carry the model's decision: nothing
+            # runs, so they are not tool executions (and were never LLM calls).
+            counts.control += 1
+            return
         counts.total += 1
         entry = counts.by_tool.setdefault(call.name, ToolUsage())
         entry.calls += 1
@@ -1184,8 +1342,21 @@ class JsonAgent:
             ok = False
             unsourced += in_text
             problems.append("figures in the answer text that no tool returned: " + ", ".join(in_text))
-        if not ok and not state.evidence_retry:
+        # A table row with a cell too few puts every value after the gap under
+        # the wrong column - a wrong answer to the reader even when each figure
+        # is right.  It shares the one retry with the figure check.
+        broken_tables = _table_problems(str(answer.get("answer") or ""))
+        if broken_tables:
+            state.debug.warnings.append({"code": "table_malformed", "problems": broken_tables})
+        if (not ok or broken_tables) and not state.evidence_retry:
             state.evidence_retry = True
+            if broken_tables:
+                state.notes.append(prompts.note("N10", detail="; ".join(broken_tables)[:400]))
+                if ok:
+                    # Only the layout is wrong: no data is needed to fix it.
+                    state.force_tool_choice = self.FINAL_CHOICE
+                    self.verbose.event(f"the answer has a broken table: {broken_tables[0]}", "red")
+                    return False
             if unsourced:
                 state.notes.append(prompts.note("N6", value=", ".join(dict.fromkeys(unsourced))[:200]))
             paths = [problem for problem in problems if problem.startswith("evidence path")]
@@ -1459,7 +1630,12 @@ class JsonAgent:
                 if not isinstance(metric, Mapping):
                     continue
                 subject = metric.get("expr") or metric.get("field")
-                parts.append(f"{metric.get('op')} of {subject}" if subject else str(metric.get("op")))
+                part = f"{metric.get('op')} of {subject}" if subject else str(metric.get("op"))
+                if metric.get("where"):
+                    part += " (filtered)"
+                if metric.get("percent_of_total"):
+                    part += " as % of total"
+                parts.append(part)
             how = ", ".join(parts[:3]) or "aggregate"
             group_by = produced.args.get("group_by") or []
             if group_by:
@@ -1467,6 +1643,9 @@ class JsonAgent:
             used = getattr(produced.result.stats, "values_used", None) if produced.result.stats else None
             if used is not None:
                 how += f", {used} values"
+            compute = produced.args.get("compute") or {}
+            if isinstance(compute, Mapping) and compute:
+                how += "; " + ", ".join(f"{name} = {expression}" for name, expression in list(compute.items())[:2])
         else:
             compute = produced.args.get("compute") or {}
             how = ", ".join(f"{name} = {expression}" for name, expression in list(compute.items())[:3])
@@ -1555,17 +1734,6 @@ class JsonAgent:
         state.debug.phases.append(PhaseEntry(phase=phase, chosen_by="limit", thought=reason))
         self.verbose.event(f"forced {phase}: {reason}", "red")
 
-    def _override(self, state: _RunState, phase: str, reason: str) -> None:
-        """Force a phase without running it (used for the time limit)."""
-        self._record_override(state, phase, reason)
-        state.phase = phase
-        state.phase_changed = True
-        state.status = "partial"
-        state.stopped_reason = "timeout" if "time" in reason else state.stopped_reason
-        if phase == "finish":
-            state.force_tool_choice = self.FINAL_CHOICE
-            state.messages.append({"role": "user", "content": prompts.forced_finish_prompt(reason)})
-
     async def _forced_finish(self, state: _RunState, reason: str) -> None:
         """One last call with tools turned off except ``final_answer``.
 
@@ -1600,6 +1768,94 @@ class JsonAgent:
             state.finished = True
             return
         self._answer_from_evidence(state, reason)
+
+    async def _finish_late(self, state: _RunState, reason: str, allow_llm: bool = True) -> None:
+        """Write the final answer after the work stopped early.
+
+        The time left includes the reserve no step may use, so the model gets
+        one call to write its answer from what it found - with only
+        ``final_answer`` allowed.  When no LLM call can be made, or it does not
+        arrive in time, the answer is built from the stored results instead.
+        Never runs past ``timeout_seconds``.
+        """
+        self._close_open_tool_calls(state)
+        self._report_finished_tasks(state)
+        remaining = self.config.timeout_seconds - state.elapsed()
+        if allow_llm and remaining >= 2.0:
+            self.verbose.event(f"writing the final answer ({reason}); {remaining:.0f}s left", "red")
+            told = reason
+            if remaining < 45:
+                # A detailed answer takes a model 20-40 s to write; with less
+                # time left it would be cut off and the user would get raw tool
+                # results instead.  A short one fits.
+                told = (
+                    f"{reason}; about {remaining:.0f} seconds are left, so keep the answer short: "
+                    "the direct answer and its key figures, with at most one small table"
+                )
+            try:
+                await asyncio.wait_for(self._forced_finish(state, told), timeout=remaining)
+            except asyncio.TimeoutError:
+                state.debug.errors.append(
+                    DebugErrorEntry(
+                        iteration=state.iteration, type="timeout",
+                        message="the final answer did not arrive within the time limit",
+                    )
+                )
+        if state.final_answer is None:
+            self._answer_from_evidence(state, reason)
+
+    @staticmethod
+    def _close_open_tool_calls(state: _RunState) -> None:
+        """Give every tool call of the last reply a result, after a cut in the middle of it.
+
+        The final answer is written from this history, and a provider refuses
+        a history in which a tool call has no result.
+        """
+        for index in range(len(state.messages) - 1, -1, -1):
+            message = state.messages[index]
+            if message.get("role") == "tool":
+                continue
+            if message.get("role") == "assistant" and message.get("tool_calls"):
+                answered = {later.get("tool_call_id") for later in state.messages[index + 1 :]}
+                for call in message["tool_calls"]:
+                    if call.get("id") in answered:
+                        continue
+                    name = (call.get("function") or {}).get("name")
+                    state.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id"),
+                            "name": name,
+                            "content": compact_json(
+                                {
+                                    "ok": False,
+                                    "tool": name,
+                                    "error": {
+                                        "code": "not_run",
+                                        "message": "the run stopped before this call finished",
+                                        "hint": "answer from the results you already have",
+                                    },
+                                }
+                            ),
+                        }
+                    )
+            return
+
+    def _report_finished_tasks(self, state: _RunState) -> None:
+        """Sub-tasks that finished before a cut in the middle of delegating.
+
+        Their findings reach the final answer instead of being lost with the cut.
+        """
+        unsent = [task for task in state.sub_results[state.findings_sent :] if (task.response or "").strip()]
+        if not unsent:
+            return
+        text = "\n".join(
+            f"[task {number}] status: {task.status}\n  answer: {task.response}\n"
+            f"  key values: {compact_json((task.answer or {}).get('key_values') or [])}"
+            for number, task in enumerate(unsent, start=state.findings_sent + 1)
+        )
+        state.messages.append({"role": "user", "content": prompts.consolidate_input(state.question, text)})
+        state.findings_sent = len(state.sub_results)
 
     def _answer_from_evidence(self, state: _RunState, reason: str) -> None:
         """Build an answer from the stored results when no LLM call is possible.
@@ -1732,6 +1988,8 @@ class JsonAgent:
     ) -> dict | None:
         """One LLM call that must answer with JSON; one retry, then give up."""
         messages = [{"role": "user", "content": prompt}]
+        if state.now is not None:
+            messages.insert(0, {"role": "system", "content": "Current date and time: " + prompts.now_line(state.now)})
         for attempt in range(2):
             try:
                 reply = await self._call_llm(
@@ -1860,11 +2118,13 @@ class JsonAgent:
 
             if not runnable:
                 continue
-            # A sub-agent gets the time that is left, less what consolidating
-            # needs - not a full time limit of its own, which would outlast
-            # this run and take every finished task down with it.
-            reserve = min(60.0, self.config.timeout_seconds * 0.2)
-            budget = self.config.timeout_seconds - state.elapsed() - reserve
+            # A sub-agent gets the working time that is left - not a full time
+            # limit of its own, which would outlast this run and take every
+            # finished task down with it.  The reserve after it is for the
+            # consolidated answer; the small margin (5%, at most 2 s) lets
+            # their findings reach the history before the working time ends.
+            margin = min(2.0, self.config.timeout_seconds * 0.05)
+            budget = state.work_until - state.elapsed() - margin
             if budget <= 1.0:
                 reason = "skipped because not enough time was left in the run"
                 for task in runnable:
@@ -1894,6 +2154,7 @@ class JsonAgent:
 
         publish()
 
+        state.findings_sent = len(state.sub_results)
         state.messages.append(
             {
                 "role": "user",
@@ -1968,13 +2229,20 @@ class JsonAgent:
             upstream_findings=upstream or None,
             instructions=self.instructions,
         )
-        result = await sub_agent.arun(str(task["sub_question"]))
-        self._merge_usage(state, result.usage)
+        # The sub-agent is told the time the user's question was received,
+        # not the time it happens to start.
+        result = await sub_agent.arun(str(task["sub_question"]), now=state.now)
+        self._merge_usage(state, result.usage, label=f"task-{task['id']}")
         state.sub_evidence |= result._evidence
         return result
 
-    def _merge_usage(self, state: _RunState, other: Usage) -> None:
-        """Add a sub-agent's numbers to this run's totals."""
+    def _merge_usage(self, state: _RunState, other: Usage, label: str = "sub-agent") -> None:
+        """Add a sub-agent's numbers to this run's totals.
+
+        Its LLM calls are listed in ``per_call`` as well, and counted in the
+        phase that ran it, so the per-call list, the phases and the total all
+        give the same number of LLM calls.
+        """
         usage = state.usage
         usage.llm_calls.sub_agents += other.llm_calls.total
         usage.llm_calls.total += other.llm_calls.total
@@ -1986,6 +2254,13 @@ class JsonAgent:
         usage.tool_calls.total += other.tool_calls.total
         usage.tool_calls.succeeded += other.tool_calls.succeeded
         usage.tool_calls.failed += other.tool_calls.failed
+        usage.tool_calls.control += other.tool_calls.control
+        for entry in other.per_call:
+            usage.per_call.append(
+                entry.model_copy(update={"n": len(usage.per_call) + 1, "purpose": f"{label}: {entry.purpose}"})
+            )
+        if state.debug.phases:
+            state.debug.phases[-1].llm_calls += other.llm_calls.total
         for name, entry in other.tool_calls.by_tool.items():
             mine = usage.tool_calls.by_tool.setdefault(name, ToolUsage())
             mine.calls += entry.calls

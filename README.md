@@ -157,8 +157,9 @@ service = JsonAgentService(llm=llm)
 
 **Give the client its own timeout, below `timeout_seconds`.** A synchronous
 client's call runs in a worker thread that the agent's time limit cannot stop.
-With the SDK default of 600 s, one stalled gateway call ends the run as
-`partial` and leaves the thread waiting for minutes more. With a short timeout
+`run()` / `ask()` no longer wait for such a call - the answer comes back on
+time and the call ends in the background - but until it does it holds a
+worker thread, and a script waits for it before it exits. With a short timeout
 the SDK retries the call instead:
 
 ```python
@@ -301,7 +302,7 @@ Seven do work on the data:
 | `search` | Find where something is and return its record in the same call. |
 | `get_values` | Fetch the values at one or many paths. |
 | `query_records` | Filter, calculate, sort and pick fields over records. |
-| `aggregate` | count / sum / avg / min / max / median / distinct, with group-by. |
+| `aggregate` | count / sum / avg / min / max / median / distinct, with group-by; shares (%) and ratios per group. |
 | `join_records` | Combine records of two datasets or sections by a key. |
 | `calculate` | Exact arithmetic on numbers the model already has. |
 
@@ -328,6 +329,17 @@ Some behaviours worth knowing:
   `"... +N more values"` entry whose count makes the counts add up.
 - `group_by`, `distinct` and `value_counts` treat `"Equity"`, `"equity"` and
   `"Equity "` as one value — the same rule filters and joins use — and say so.
+- Percentages come out of `aggregate` in the same call, with no separate tool:
+  `percent_of_total` on a `count` / `sum` metric adds `<alias>_pct` (each group's
+  share of the total over **all** groups, so a top-N still shows shares of the
+  real whole) and `totals`; on `value_counts` it adds `pct` to each value. A
+  metric's own `where` counts only the records that meet a condition, and
+  `compute` does arithmetic over the metric aliases per group — a return on
+  cost (`pnl / cost * 100`), or the share of records in loss.
+- A field name sent right after a list — `["dto", "portfolioIds"]` when `dto`
+  is a list — is read as `["dto", "*", "portfolioIds"]`, and the schema's
+  `[*]` written into a path as `"*"`, with a note saying so. This is tried only
+  when the path would otherwise fail, so a path that works reads as before.
 - Amounts are read the way finance data writes them: `"12,34,567"` (Indian
   grouping), `"INR 1,00,000"`, `"Rs. 5,000/-"`, `"(500)"`. A total over values
   naming different currencies comes with a warning. `round()` rounds half up,
@@ -420,8 +432,8 @@ recorded in `result.debug.overrides`.
 | Field | What it holds |
 |---|---|
 | `response` | The answer in words, ready to show a user. |
-| `status` | `success`, `partial`, `llm_error`, `invalid_input` or `timeout`. |
-| `stopped_reason` | Why the loop ended. |
+| `status` | `success`, `partial`, `llm_error`, `invalid_input` or `timeout`. A run cut short (`partial`, `llm_error`) still has an answer in `response`: the model's own when one more call was possible, otherwise the results the tools returned. |
+| `stopped_reason` | Why the loop ended: `final_answer`, `timeout`, `max_iterations`, `llm_error`, `error_limit`, `no_progress`. |
 | `answer` | The structured `final_answer`: key values, evidence, and anything unavailable. |
 | `verified` | Python checked every evidence path exists, and that every figure the answer states — in `key_values` **and in the text** — came from a tool result. |
 | `citations` | The figures a tool worked out, and the ones no tool returned. |
@@ -473,7 +485,9 @@ nonsense value fails at construction.
 | `max_parallel_tool_calls` | `8` | Tool calls run at the same time from one reply. |
 | `max_tool_result_tokens` | `6000` | A bigger result is cut to fit, with a note naming what was left out and how to get it (`offset` for the next page, or the paths to ask for again). |
 | `timeout_seconds` | `300.0` | Wall clock for the whole run. Raise for big workbooks or multi-file work. |
+| `finish_reserve_seconds` | `None` | Seconds at the end of the run that only the final answer may use (default 20% of `timeout_seconds`, at least 20 and at most 60, never over half). Work stops before it, so a run cut short by time, the step limit or a failing LLM still ends with an answer the model wrote from what it found. |
 | `answer_style` | `"detailed"` | `"brief"` for a short summary, `"detailed"` for a fuller explanation. |
+| `max_output_tokens` | `30000` | Longest reply the model may write, sent to clients whose API needs a limit (Anthropic). A detailed answer that lists many records needs the room; the model stops when it is done, so a high limit costs nothing. OpenAI-compatible clients get no limit (the model's own applies). An `AnthropicClientAdapter` you build yourself keeps its own `max_tokens`. Long answers take time to write - give the client a timeout of a few minutes (`Anthropic(..., timeout=300)`). |
 
 ### Context and compaction
 
@@ -679,12 +693,25 @@ serving other requests while a big workbook loads.
 result = service.ask("Give me an overview.", sources=["sales.xlsx"])
 
 print(result.status)                      # success / partial / timeout / ...
-print(result.usage.iterations)            # loop turns taken
-print(result.usage.llm_calls.total)       # calls to the model
-print(result.usage.tool_calls.total)      # tool calls made
-print(result.usage.tokens.total)          # tokens in + out
+print(result.usage.iterations)            # steps: loop turns of the main agent
+print(result.usage.llm_calls.total)       # real calls to the model, sub-agents included
+print(result.usage.tool_calls.total)      # tools run in Python (no LLM, no tokens)
+print(result.usage.tool_calls.control)    # next_step / final_answer: the model's decisions
+print(result.usage.tokens.total)          # tokens in + out, as the provider reported them
 print(result.usage.cost)                  # only if prices are configured
+print(result.debug.now_utc)               # the time every LLM call was told
 ```
+
+`usage.per_call` lists every LLM call, a sub-agent's as `task-<id>: <purpose>`,
+so it has exactly `llm_calls.total` entries. Its `tool_calls` is how many tools
+the model *asked for* in that reply; they then run in Python and are not LLM
+calls.
+
+Every LLM call of a question - sub-agents and compaction included - is told the
+same UTC date and time: the moment `ask()` / `aask()` received the question,
+taken before any file is loaded. `run()` / `arun()` take it on arrival too, or
+accept it as `now=`. It is added at the end of the system prompt, so questions
+like "this month" or "the last 30 days" are read against today.
 
 ### Seeing what went wrong
 
